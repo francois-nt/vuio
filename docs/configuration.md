@@ -40,7 +40,14 @@ interface = "0.0.0.0"     # Network interface to bind (0.0.0.0 for all interface
 name = "VuIO Media Server" # DLNA & AirPlay friendly name
 uuid = ""                 # Device UUID (auto-generated if empty)
 ip = ""                   # Specific IP for DLNA announcements (optional, overrides auto-detection)
+# icon_path = "/etc/vuio/icon.png" # Optional PNG advertised to UPnP clients
 ```
+
+Set `icon_path` in `config.toml` to use a custom PNG. Relative paths are resolved
+from the directory containing the configuration file. VuIO loads the image on
+startup and when it reloads the configuration. An omitted setting uses the
+embedded logo. If the configured PNG cannot be loaded, VuIO logs a warning and
+uses the embedded logo.
 
 ### `[network]`
 

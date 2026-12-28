@@ -1,7 +1,10 @@
 use super::rendering::*;
 use super::*;
+use crate::web::device_icon::{CONTENT_TYPE, PATH};
 
+/// Generates the UPnP device description, including the published server icon.
 pub async fn generate_description_xml<D: DatabaseManager>(state: &AppState<D>) -> String {
+    let (config, icon) = state.live_config.load_with_icon();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <root xmlns="urn:schemas-upnp-org:device-1-0">
@@ -12,6 +15,15 @@ pub async fn generate_description_xml<D: DatabaseManager>(state: &AppState<D>) -
         <manufacturer>VuIO</manufacturer>
         <modelName>VuIO Server</modelName>
         <UDN>uuid:{}</UDN>
+        <iconList>
+            <icon>
+                <mimetype>{CONTENT_TYPE}</mimetype>
+                <width>{width}</width>
+                <height>{height}</height>
+                <depth>{depth}</depth>
+                <url>{PATH}</url>
+            </icon>
+        </iconList>
         <serviceList>
             <service>
                 <serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType>
@@ -37,8 +49,11 @@ pub async fn generate_description_xml<D: DatabaseManager>(state: &AppState<D>) -
         </serviceList>
     </device>
 </root>"#,
-        xml_escape(&state.current_config().server.name),
-        state.current_config().server.uuid
+        xml_escape(&config.server.name),
+        config.server.uuid,
+        width = icon.width,
+        height = icon.height,
+        depth = icon.depth,
     )
 }
 
