@@ -213,6 +213,60 @@ pub struct AppConfig {
     pub mcp: McpConfig,
     #[serde(default)]
     pub transcode: TranscodeConfig,
+    #[serde(default)]
+    pub upnp: UpnpConfig,
+}
+
+/// UPnP ContentDirectory presentation settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpnpConfig {
+    /// Ordered categories to expose. An empty list selects the built-in hierarchy.
+    #[serde(default)]
+    pub root_folders: Vec<UpnpRootFolder>,
+}
+
+/// One category in a configured UPnP root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpnpRootFolder {
+    #[serde(rename = "type")]
+    pub kind: UpnpRootKind,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub flatten: bool,
+}
+
+/// The existing UPnP root categories and their stable object IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpnpRootKind {
+    Video,
+    Audio,
+    Image,
+    Radio,
+}
+
+impl UpnpRootKind {
+    pub(crate) const ALL: [Self; 4] = [Self::Video, Self::Audio, Self::Image, Self::Radio];
+
+    /// Return the TOML type and UPnP object ID for this category.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Audio => "audio",
+            Self::Image => "image",
+            Self::Radio => "radio",
+        }
+    }
+
+    /// Return the label used by the built-in hierarchy.
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Video => "Video",
+            Self::Audio => "Music",
+            Self::Image => "Pictures",
+            Self::Radio => "Radio",
+        }
+    }
 }
 
 /// The Model Context Protocol server, which lets an AI agent browse, search and

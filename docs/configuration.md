@@ -63,6 +63,69 @@ NIC or a container bridge beside the LAN needs for the televisions on both to fi
 server. An explicitly configured `server.ip` (or `VUIO_IP`) still wins over the
 per-interface address, since that is what a host-networked container relies on.
 
+### `[[upnp.root_folders]]`
+
+Edit `config.toml` to choose which categories appear at the UPnP root and in
+which order. Changes apply on reload. With no entries, VuIO uses its built-in
+hierarchy in this order.
+
+| `type` | Default name |
+|---|---|
+| `video` | Video |
+| `audio` | Music |
+| `image` | Pictures |
+| `radio` | Radio |
+
+Each `[[upnp.root_folders]]` entry requires a unique `type`. The optional
+`name` overrides the displayed name and preserves the object ID. `flatten`
+defaults to `false`.
+When set to `true`, the category's immediate children take its place at the
+root, in their usual order, and any `name` is ignored. The hierarchy below
+those children stays intact. Omit a category to hide it from the root. Existing
+object IDs and media URLs remain usable. Clients can request `+dc:title` or
+`-dc:title` to sort the configured root by title before pagination.
+
+Expose only Video.
+
+```toml
+[[upnp.root_folders]]
+type = "video"
+```
+
+Flatten Video and keep the Music container.
+
+```toml
+[[upnp.root_folders]]
+type = "video"
+flatten = true
+
+[[upnp.root_folders]]
+type = "audio"
+```
+
+Rename Video to Films.
+
+```toml
+[[upnp.root_folders]]
+type = "video"
+name = "Films"
+```
+
+Keep the Radio container alongside the children of Video and Pictures.
+
+```toml
+[[upnp.root_folders]]
+type = "video"
+flatten = true
+
+[[upnp.root_folders]]
+type = "image"
+flatten = true
+
+[[upnp.root_folders]]
+type = "radio"
+```
+
 ### `[web_ui]`
 
 Modern Svelte web client listener.

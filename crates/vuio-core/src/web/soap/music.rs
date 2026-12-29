@@ -739,7 +739,8 @@ pub(super) async fn handle_music_node_browse<D: DatabaseManager + 'static>(
     xml_response(body)
 }
 
-fn xml_response(body: axum::body::Bytes) -> Response {
+/// Serve a rendered ContentDirectory response with its DLNA headers.
+pub(super) fn xml_response(body: axum::body::Bytes) -> Response {
     (
         StatusCode::OK,
         [

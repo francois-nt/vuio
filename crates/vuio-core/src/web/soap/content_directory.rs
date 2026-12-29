@@ -112,28 +112,12 @@ impl ContentDirectoryHandler {
         let monitored_dirs = state.media_directories.read().await.clone();
         let unavailable_roots = state.unavailable_roots.read().await.clone();
 
-        // The folder the id names, if it is on disk and its library is mounted.
-        // Configured/removable roots are hidden while unavailable; the watcher
-        // recovery loop rescans and republishes them when they return.
-        let browse_path = folder_on_disk(state, &monitored_dirs, path_prefix_str).filter(|path| {
-            path.is_dir() && !unavailable_roots.iter().any(|root| path.starts_with(root))
-        });
-
         // If there are multiple monitored directories and we are at the root, return virtual folders
         let containers = if path_prefix_str.is_empty() && monitored_dirs.len() > 1 {
             let mut containers = Vec::new();
-            for (idx, dir) in monitored_dirs.iter().enumerate() {
-                let path = PathBuf::from(&dir.path);
-                if !path.is_dir() || unavailable_roots.contains(&path) {
-                    continue;
-                }
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| dir.path.clone());
+            for (child_path, name) in visible_libraries(&monitored_dirs, &unavailable_roots) {
                 // Counted exactly as BrowseMetadata counts the same id, so a TV
                 // that reads the number from either place sees one answer.
-                let child_path = format!("d{idx}");
                 let child_count =
                     count_media_folder_children(state, media_type_filter, &child_path).await;
                 containers.push(
@@ -149,20 +133,9 @@ impl ContentDirectoryHandler {
                 );
             }
             containers
-        } else if let Some(browse_path) = browse_path.as_deref() {
-            // Apply canonical path normalization to match how paths are stored in the database
-            let canonical_browse_path = match state
-                .filesystem_manager
-                .get_canonical_path(browse_path)
-            {
-                Ok(canonical) => std::path::PathBuf::from(canonical),
-                Err(e) => {
-                    warn!("Failed to get canonical path for browse request '{}': {}, using basic normalization", browse_path.display(), e);
-                    state.web_metrics.record_error();
-                    state.filesystem_manager.normalize_path(browse_path)
-                }
-            };
-
+        } else if let Some(canonical_parent) =
+            indexed_folder(state, &monitored_dirs, &unavailable_roots, path_prefix_str)
+        {
             let requested_count = browse_page_limit(params);
             let bookmarks = if matches!(
                 client,
@@ -182,7 +155,6 @@ impl ContentDirectoryHandler {
                 bookmarks,
                 transcode: crate::web::transcode_advert(state),
             };
-            let canonical_parent = canonical_browse_path.to_string_lossy().into_owned();
             let mime_family = media_type_filter.to_owned();
             let object_id = params.object_id.clone();
             let starting_index = params.starting_index as usize;
@@ -303,21 +275,17 @@ impl ContentDirectoryHandler {
     ) -> Response {
         use crate::web::xml::{generate_container_list_response, ContainerSpec};
 
-        const ROOTS: [(&str, &str); 4] = [
-            ("video", "Video"),
-            ("audio", "Music"),
-            ("image", "Pictures"),
-            ("radio", "Radio"),
-        ];
-        let page = browse_page_bounds(params, ROOTS.len());
+        let roots = crate::config::UpnpRootKind::ALL;
+        let page = browse_page_bounds(params, roots.len());
         let mut containers = Vec::with_capacity(page.len());
-        for (id, title) in &ROOTS[page] {
+        for root in &roots[page] {
             // The same count BrowseMetadata reports for the id.
-            let (_, _, _, child_count) = resolve_container_metadata(id, state).await;
-            containers.push(ContainerSpec::folder(*id, *title).with_child_count(child_count));
+            let (_, _, _, child_count) = resolve_container_metadata(root.id(), state).await;
+            containers
+                .push(ContainerSpec::folder(root.id(), root.title()).with_child_count(child_count));
         }
         let context = render_context(state).await;
-        let response = generate_container_list_response("0", &containers, ROOTS.len(), &context);
+        let response = generate_container_list_response("0", &containers, roots.len(), &context);
         (
             StatusCode::OK,
             [
@@ -353,11 +321,7 @@ impl ContentDirectoryHandler {
             .read(move |session| {
                 crate::web::xml::generate_indexed_items_response(
                     session,
-                    crate::database::MediaFileQuery::Filtered {
-                        after_id: None,
-                        mime_family: Some("audio/radio".to_owned()),
-                        text: None,
-                    },
+                    super::root::radio_query(),
                     "radio",
                     starting_index,
                     requested_count,
@@ -395,10 +359,26 @@ pub async fn content_directory_control<D: DatabaseManager + 'static>(
             Ok(action) => action,
             Err(response) => return *response,
         };
+        let config = state.current_config();
+        let folders = &config.upnp.root_folders;
         if action == "Browse" {
             let mut params = parse_browse_params(&body);
             info!("Browse request - ObjectID: {}, BrowseFlag: {:?}, StartingIndex: {}, RequestedCount: {}",
                   params.object_id, params.browse_flag, params.starting_index, params.requested_count);
+
+            if params.browse_flag == BrowseFlag::Metadata
+                && folders.iter().any(|folder| folder.flatten && folder.kind != crate::config::UpnpRootKind::Audio)
+            {
+                if let Ok(id) = params.object_id.parse::<i64>() {
+                    if id > 0 && id.to_string() == params.object_id {
+                        match super::root::file_metadata(id, folders, &state).await {
+                            Ok(Some(body)) => return xml_response(body),
+                            Ok(None) => {}
+                            Err(error) => return super::root::failed(error),
+                        }
+                    }
+                }
+            }
 
             // Samsung BASICVIEW (X_GetFeatureList) advertises containers 1/2/3; some
             // firmwares (DCM10) use A/V/I. Rewrite to our real media roots so nested
@@ -411,13 +391,19 @@ pub async fn content_directory_control<D: DatabaseManager + 'static>(
             }
 
             // Samsung probes folders with BrowseMetadata and uses childCount to decide
-            // whether the folder is empty. Always answer with a single container.
+            // whether the folder is empty.
             if params.browse_flag == BrowseFlag::Metadata {
-                return handle_browse_metadata(&params, &state).await;
+                return handle_browse_metadata(&params, &state, folders).await;
             }
 
             // Handle root browse request (ObjectID "0")
             if params.object_id == "0" {
+                if !folders.is_empty() {
+                    return match super::root::browse(&params, folders, &state).await {
+                        Ok(body) => xml_response(body),
+                        Err(error) => super::root::failed(error),
+                    };
+                }
                 return ContentDirectoryHandler::handle_root_browse(&params, &state).await;
             }
 
@@ -453,15 +439,25 @@ pub async fn content_directory_control<D: DatabaseManager + 'static>(
             let content = "<SearchCaps>dc:creator,dc:date,dc:title,upnp:album,upnp:actor,upnp:artist,upnp:class,upnp:genre,@refID</SearchCaps>";
             build_soap_response("GetSearchCapabilities", "urn:schemas-upnp-org:service:ContentDirectory:1", content)
         } else if action == "GetSortCapabilities" {
-            let content = "<SortCaps>dc:title,dc:date,upnp:class,upnp:album,upnp:originalTrackNumber</SortCaps>";
+            let content = if folders.is_empty() {
+                "<SortCaps>dc:title,dc:date,upnp:class,upnp:album,upnp:originalTrackNumber</SortCaps>"
+            } else {
+                "<SortCaps>dc:title</SortCaps>"
+            };
             build_soap_response("GetSortCapabilities", "urn:schemas-upnp-org:service:ContentDirectory:1", content)
         } else if action == "GetSystemUpdateID" {
             let update_id = state.content_update_id.load(Ordering::SeqCst);
             let content = format!("<Id>{}</Id>", update_id);
             build_soap_response("GetSystemUpdateID", "urn:schemas-upnp-org:service:ContentDirectory:1", &content)
         } else if action == "X_GetFeatureList" {
-            let content = r#"<FeatureList>&lt;?xml version="1.0" encoding="utf-8"?&gt;&lt;Features xmlns="urn:schemas-upnp-org:av:avs" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="urn:schemas-upnp-org:av:avs http://www.upnp.org/schemas/av/avs.xsd"&gt;&lt;Feature name="samsung.com_BASICVIEW" version="1"&gt;&lt;container id="A" type="object.item.audioItem"/&gt;&lt;container id="V" type="object.item.videoItem"/&gt;&lt;container id="I" type="object.item.imageItem"/&gt;&lt;/Feature&gt;&lt;/Features&gt;</FeatureList>"#;
-            build_soap_response("X_GetFeatureList", "urn:schemas-upnp-org:service:ContentDirectory:1", content)
+            use crate::config::UpnpRootKind::{Audio, Image, Video};
+            let advertised = [(Audio, "A", "audioItem"), (Video, "V", "videoItem"), (Image, "I", "imageItem")]
+                .into_iter()
+                .filter(|(kind, _, _)| folders.is_empty() || folders.iter().any(|f| f.kind == *kind && !f.flatten))
+                .map(|(_, id, class)| format!(r#"&lt;container id="{id}" type="object.item.{class}"/&gt;"#))
+                .collect::<String>();
+            let content = format!(r#"<FeatureList>&lt;?xml version="1.0" encoding="utf-8"?&gt;&lt;Features xmlns="urn:schemas-upnp-org:av:avs" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="urn:schemas-upnp-org:av:avs http://www.upnp.org/schemas/av/avs.xsd"&gt;&lt;Feature name="samsung.com_BASICVIEW" version="1"&gt;{advertised}&lt;/Feature&gt;&lt;/Features&gt;</FeatureList>"#);
+            build_soap_response("X_GetFeatureList", "urn:schemas-upnp-org:service:ContentDirectory:1", &content)
         } else if action == "X_SetBookmark" {
             let object_id = xml_element_text(&body, "ObjectID");
             let pos_second = xml_element_text(&body, "PosSecond");

@@ -229,6 +229,7 @@ impl AppConfig {
             network,
             media,
             database,
+            upnp: Default::default(),
             management: ManagementConfig {
                 // Defaults off. It used to default on, which was harmless only
                 // because nothing read it; now that it turns auth on, defaulting
@@ -444,6 +445,7 @@ impl AppConfig {
 
         Self {
             transcode: TranscodeConfig::default(),
+            upnp: Default::default(),
             server: ServerConfig {
                 port: platform_config
                     .preferred_ports

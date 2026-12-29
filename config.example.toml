@@ -28,6 +28,20 @@ announce_interval_seconds = 300
 # upnp_callback_allowed_networks = []     # Extra CIDRs allowed as UPnP event callbacks
 # Note: SSDP port is hardcoded to 1900 (DLNA standard) and cannot be changed
 
+# Optional UPnP root selection in display order. Leave these entries commented
+# for the built-in Video, Music, Pictures and Radio containers.
+# Types: video, audio, image, radio. Only listed categories appear at the root.
+# [[upnp.root_folders]]
+# type = "video"
+# flatten = true
+#
+# [[upnp.root_folders]]
+# type = "audio"
+# name = "Music"
+#
+# [[upnp.root_folders]]
+# type = "radio"
+
 [media]
 scan_on_startup = true
 watch_for_changes = true

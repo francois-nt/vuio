@@ -2,6 +2,48 @@ use super::*;
 use tempfile::{NamedTempFile, TempDir};
 
 #[test]
+fn upnp_root_folders_validate_and_round_trip() -> Result<()> {
+    let temp = TempDir::new()?;
+    let path = temp.path().join("config.toml");
+    let mut config = AppConfig::default();
+    config.media.directories[0].path = temp.path().to_string_lossy().into_owned();
+    config.save_to_file(&path)?;
+    let base = std::fs::read_to_string(&path)?;
+
+    let folders = r#"
+[[upnp.root_folders]]
+type = "video"
+flatten = true
+name = " "
+
+[[upnp.root_folders]]
+type = "audio"
+name = "Albums"
+"#;
+    std::fs::write(&path, format!("{base}\n{folders}"))?;
+    let config = AppConfig::load_from_file(&path)?;
+    assert!(config.upnp.root_folders[0].flatten);
+    assert!(!config.upnp.root_folders[1].flatten);
+    config.save_to_file(&path)?;
+    assert!(std::fs::read_to_string(&path)?.contains("[[upnp.root_folders]]"));
+    assert_eq!(AppConfig::load_from_file(&path)?, config);
+
+    for (invalid, expected) in [
+        ("type = 'unknown'", "unknown variant"),
+        (
+            "type = 'video'\n[[upnp.root_folders]]\ntype = 'video'",
+            "Duplicate type 'video'",
+        ),
+        ("type = 'radio'\nname = '  '", "non-whitespace"),
+    ] {
+        std::fs::write(&path, format!("{base}\n[[upnp.root_folders]]\n{invalid}"))?;
+        let error = AppConfig::load_from_file(&path).unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_default_config_creation() {
     let config = AppConfig::default_for_platform();
     let platform_config = PlatformConfig::for_current_platform();

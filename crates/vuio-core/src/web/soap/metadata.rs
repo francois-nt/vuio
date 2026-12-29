@@ -5,12 +5,31 @@ use super::*;
 pub(super) async fn handle_browse_metadata<D: DatabaseManager + 'static>(
     params: &BrowseParams,
     state: &AppState<D>,
+    folders: &[crate::config::UpnpRootFolder],
 ) -> Response {
     use crate::web::xml::generate_container_metadata_response;
 
     let update_id = state.content_update_id.load(Ordering::SeqCst);
-    let (parent_id, title, class, child_count) =
-        resolve_container_metadata(&params.object_id, state).await;
+    let id = &params.object_id;
+    let configured = if folders.is_empty() {
+        None
+    } else {
+        match super::root::metadata(id, folders, state).await {
+            Ok(spec) => spec,
+            Err(error) => return super::root::failed(error),
+        }
+    };
+    let (parent_id, title, class, child_count) = if let Some(spec) = configured {
+        let parent = if id == "0" { "-1" } else { "0" };
+        (parent.to_owned(), spec.title, spec.class, spec.child_count)
+    } else {
+        let (parent, title, class, count) = resolve_container_metadata(id, state).await;
+        match super::root::promoted_count(id, &parent, folders, state).await {
+            Ok(Some(count)) => ("0".to_owned(), title, class, count),
+            Ok(None) => (parent, title, class, count),
+            Err(error) => return super::root::failed(error),
+        }
+    };
     let response = generate_container_metadata_response(
         &params.object_id,
         &parent_id,

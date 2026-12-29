@@ -21,7 +21,8 @@ use model::{
 pub use model::{
     AppConfig, ConfigOverrides, DatabaseConfig, ManagementConfig, McpConfig, MediaConfig,
     MediaInfoConfig, MonitoredDirectoryConfig, NetworkConfig, NetworkInterfaceConfig, ServerConfig,
-    TranscodeAudioFormat, TranscodeConfig, TranscodeMode, ValidationMode, WebUiConfig,
+    TranscodeAudioFormat, TranscodeConfig, TranscodeMode, UpnpRootFolder, UpnpRootKind,
+    ValidationMode, WebUiConfig,
 };
 
 use crate::platform::config::PlatformConfig;

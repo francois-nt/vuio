@@ -19,7 +19,33 @@ impl ConfigValidator {
         Self::validate_database_config(config)?;
         Self::validate_management(config)?;
         Self::validate_transcode(config)?;
+        Self::validate_upnp(config)?;
         Self::validate_platform_specific(config)?;
+        Ok(())
+    }
+
+    /// Reject duplicate categories and empty names in the configured UPnP root.
+    fn validate_upnp(config: &AppConfig) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for folder in &config.upnp.root_folders {
+            if !seen.insert(folder.kind) {
+                return Err(anyhow!(
+                    "Duplicate type '{}' in upnp.root_folders",
+                    folder.kind.id()
+                ));
+            }
+            if !folder.flatten
+                && folder
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.trim().is_empty())
+            {
+                return Err(anyhow!(
+                    "Name for '{}' in upnp.root_folders must contain a non-whitespace character",
+                    folder.kind.id()
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -459,6 +485,7 @@ impl ConfigValidator {
         Self::validate_database_config(config)?;
         Self::validate_management(config)?;
         Self::validate_transcode(config)?;
+        Self::validate_upnp(config)?;
         Self::validate_platform_specific(config)?;
         Ok(())
     }

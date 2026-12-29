@@ -1260,6 +1260,10 @@ mod tests {
             if leaf.starts_with("media.directories") {
                 continue;
             }
+            // UPnP root folders are an ordered array of tables edited in TOML.
+            if leaf == "upnp.root_folders" {
+                continue;
+            }
             // A build without the media info fetch keeps the `[mediainfo]` table,
             // so a file written by one that has it still loads, but offers no
             // settings for a feature it does not have.

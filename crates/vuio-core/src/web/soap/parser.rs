@@ -10,12 +10,20 @@ pub(super) enum BrowseFlag {
     Metadata,
 }
 
+/// Explicit title ordering for the configured root.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum TitleSort {
+    Ascending,
+    Descending,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct BrowseParams {
     pub(super) object_id: String,
     pub(super) browse_flag: BrowseFlag,
     pub(super) starting_index: u32,
     pub(super) requested_count: u32,
+    pub(super) title_sort: Option<TitleSort>,
 }
 
 const MAX_BROWSE_ITEMS_PER_RESPONSE: usize = 2_000;
@@ -128,6 +136,7 @@ pub(super) fn parse_browse_params(body: &str) -> BrowseParams {
     let mut browse_flag = BrowseFlag::DirectChildren;
     let mut starting_index = 0_u32;
     let mut requested_count = 0_u32;
+    let mut title_sort = None;
     let mut current_element = String::new();
     // An element's text arrives in pieces (`Andy`, `&apos;`, `s Adventures`), so
     // it is collected up to the end tag and only read there. See `xml_text`.
@@ -177,6 +186,13 @@ pub(super) fn parse_browse_params(body: &str) -> BrowseParams {
                                 0
                             });
                         }
+                        "SortCriteria" => {
+                            title_sort = match value {
+                                "+dc:title" => Some(TitleSort::Ascending),
+                                "-dc:title" => Some(TitleSort::Descending),
+                                _ => None,
+                            };
+                        }
                         _ => {}
                     }
                 }
@@ -199,5 +215,6 @@ pub(super) fn parse_browse_params(body: &str) -> BrowseParams {
         browse_flag,
         starting_index,
         requested_count,
+        title_sort,
     }
 }

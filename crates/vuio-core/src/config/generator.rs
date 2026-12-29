@@ -45,6 +45,21 @@ impl ConfigGenerator {
 
         self.update_transcode_config(config)?;
 
+        if config.upnp.root_folders.is_empty() {
+            self.template_doc.remove("upnp");
+        } else {
+            let mut upnp = toml::to_string_pretty(&config.upnp)?
+                .parse::<DocumentMut>()?
+                .into_table();
+            let folders = upnp
+                .remove("root_folders")
+                .and_then(|item| item.into_array_of_tables().ok())
+                .context("Expected an array of UPnP root folders")?;
+            upnp["root_folders"] = Item::ArrayOfTables(folders);
+            upnp.set_implicit(true);
+            self.template_doc["upnp"] = Item::Table(upnp);
+        }
+
         // Replace platform-specific placeholders
         let mut content = self.template_doc.to_string();
         content = self.replace_platform_placeholders(content, &platform_config)?;
@@ -514,6 +529,7 @@ mod tests {
 
         // Create a test configuration
         let config = AppConfig {
+            upnp: Default::default(),
             server: ServerConfig {
                 port: 9090,
                 interface: "127.0.0.1".to_string(),
@@ -628,6 +644,7 @@ mod tests {
 
         // Create a minimal configuration with empty optional fields
         let config = AppConfig {
+            upnp: Default::default(),
             server: ServerConfig {
                 port: 8080,
                 interface: "0.0.0.0".to_string(),

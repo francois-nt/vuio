@@ -21,6 +21,7 @@ mod connection;
 mod content_directory;
 mod metadata;
 mod music;
+mod root;
 
 use common::*;
 use music::*;

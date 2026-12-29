@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::MonitoredDirectoryConfig;
 use crate::web::object_id::FolderPath;
 
 /// The folder on disk that the path of a folder id names (the part after
@@ -15,6 +16,49 @@ pub(super) fn folder_on_disk<D: DatabaseManager + 'static>(
         None => state.current_config().get_primary_media_dir(),
     };
     Some(folder.under(root))
+}
+
+/// Return the virtual folders for the available libraries, in configuration order.
+pub(super) fn visible_libraries<'a>(
+    libraries: &'a [MonitoredDirectoryConfig],
+    unavailable: &'a std::collections::HashSet<PathBuf>,
+) -> impl Iterator<Item = (String, String)> + 'a {
+    libraries.iter().enumerate().filter_map(|(index, library)| {
+        let path = std::path::Path::new(&library.path);
+        if !path.is_dir() || unavailable.contains(path) {
+            return None;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| library.path.clone());
+        Some((format!("d{index}"), name))
+    })
+}
+
+/// Resolve an available folder as its path in the media index.
+///
+/// Configured/removable roots are hidden while unavailable; the watcher
+/// recovery loop rescans and republishes them when they return.
+pub(super) fn indexed_folder<D: DatabaseManager + 'static>(
+    state: &AppState<D>,
+    libraries: &[MonitoredDirectoryConfig],
+    unavailable: &std::collections::HashSet<PathBuf>,
+    path: &str,
+) -> Option<String> {
+    let path = folder_on_disk(state, libraries, path)?;
+    if !path.is_dir() || unavailable.iter().any(|root| path.starts_with(root)) {
+        return None;
+    }
+    let canonical = match state.filesystem_manager.get_canonical_path(&path) {
+        Ok(canonical) => PathBuf::from(canonical),
+        Err(error) => {
+            warn!("Failed to get canonical path for browse request '{}': {}, using basic normalization", path.display(), error);
+            state.web_metrics.record_error();
+            state.filesystem_manager.normalize_path(&path)
+        }
+    };
+    Some(canonical.to_string_lossy().into_owned())
 }
 
 /// What a folder id's path calls the folder: its decoded name, or for a bare

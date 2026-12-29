@@ -56,7 +56,7 @@ pub(super) fn xml_escape(value: &str) -> XmlEscaped<'_> {
 
 /// Writes a complete DIDL document as the escaped text of SOAP's `<Result>`
 /// directly into the final response buffer.
-pub(super) struct ByteBuffer(Vec<u8>);
+pub(crate) struct ByteBuffer(Vec<u8>);
 
 impl ByteBuffer {
     fn with_capacity(capacity: usize) -> Self {
@@ -75,7 +75,7 @@ impl std::fmt::Write for ByteBuffer {
     }
 }
 
-pub(super) struct SoapResultWriter<'a, W: std::fmt::Write>(pub(super) &'a mut W);
+pub(crate) struct SoapResultWriter<'a, W: std::fmt::Write>(pub(super) &'a mut W);
 
 impl<W: std::fmt::Write> SoapResultWriter<'_, W> {
     pub(super) fn push_str(&mut self, value: &str) {
@@ -128,7 +128,8 @@ pub(super) fn strip_matching_media_extension(base: &str, filename: &str) -> Stri
     base.to_string()
 }
 
-pub(super) fn didl_display_title(
+/// The title as displayed by the requested DLNA client.
+pub(crate) fn didl_display_title(
     title: Option<&str>,
     filename: &str,
     client: crate::web::client::DlnaClientProfile,
@@ -371,7 +372,7 @@ impl ContainerSpec {
 }
 
 /// The one place a `<container>` element is written.
-pub(super) fn write_container<W: std::fmt::Write>(
+pub(crate) fn write_container<W: std::fmt::Write>(
     output: &mut W,
     spec: &ContainerSpec,
     parent_id: &str,
@@ -441,25 +442,29 @@ pub(crate) fn directory_container_id(object_id: &str, path: &str, name: &str) ->
     }
 }
 
+/// The object ID and metadata used to render an indexed folder.
+pub(crate) fn directory_spec(object_id: &str, container: &impl DirectoryView) -> ContainerSpec {
+    // A listed directory always holds something, so a backend that cannot
+    // count (0) keeps the folder's non-empty default rather than claiming empty.
+    let child_count = usize::try_from(container.child_count())
+        .unwrap_or(usize::MAX)
+        .max(1);
+    ContainerSpec::folder(
+        directory_container_id(object_id, container.path(), container.name()),
+        container.name(),
+    )
+    .with_child_count(child_count)
+}
+
 pub(super) fn write_directory<W: std::fmt::Write, D: DirectoryView>(
     output: &mut W,
     object_id: &str,
     container: &D,
     context: &BrowseRenderContext,
 ) -> std::fmt::Result {
-    // A listed directory always holds something, so a backend that cannot
-    // count (0) keeps the folder's non-empty default rather than claiming empty.
-    let child_count = usize::try_from(container.child_count())
-        .unwrap_or(usize::MAX)
-        .max(1);
-    let spec = ContainerSpec::folder(
-        directory_container_id(object_id, container.path(), container.name()),
-        container.name(),
-    )
-    .with_child_count(child_count);
     write_container(
         output,
-        &spec,
+        &directory_spec(object_id, container),
         object_id,
         context.client,
         &context.server_ip,
@@ -467,7 +472,8 @@ pub(super) fn write_directory<W: std::fmt::Write, D: DirectoryView>(
     )
 }
 
-pub(super) fn write_media_view<W: std::fmt::Write, V: MediaFileView>(
+/// Write a media item with the parent used by this listing.
+pub(crate) fn write_media_view<W: std::fmt::Write, V: MediaFileView>(
     output: &mut W,
     object_id: &str,
     file: &V,
@@ -766,17 +772,29 @@ pub fn generate_indexed_items_response<S: DatabaseReadSession>(
     requested_count: usize,
     context: BrowseRenderContext,
 ) -> Result<Bytes> {
+    generate_didl_browse_response(&context, requested_count, |result| {
+        let summary = session.visit_files(&query, starting_index, requested_count, |file| {
+            write_media_view(result, object_id, &file, &context)
+                .map_err(|_| anyhow::anyhow!("failed to construct browse XML"))
+        })?;
+        Ok((summary.visited, summary.matched))
+    })
+}
+
+/// Render and count the objects in a DIDL Browse response.
+pub(crate) fn generate_didl_browse_response(
+    context: &BrowseRenderContext,
+    requested_count: usize,
+    write_page: impl FnOnce(&mut SoapResultWriter<'_, ByteBuffer>) -> Result<(usize, usize)>,
+) -> Result<Bytes> {
     let mut response = ByteBuffer::with_capacity(750 + requested_count.saturating_mul(500));
     response.write_str(r#"<?xml version="1.0" encoding="UTF-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
     <s:Body><u:BrowseResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"><Result>"#)?;
     let mut result = SoapResultWriter(&mut response);
     result.push_str(r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:pv="http://www.pv.com/pvplay/" xmlns:sec="http://www.sec.co.kr/">"#);
-    let summary = session.visit_files(&query, starting_index, requested_count, |file| {
-        write_media_view(&mut result, object_id, &file, &context)
-            .map_err(|_| anyhow::anyhow!("failed to construct browse XML"))
-    })?;
+    let (returned, total) = write_page(&mut result)?;
     result.push_str("</DIDL-Lite>");
-    write!(&mut response, "</Result><NumberReturned>{}</NumberReturned><TotalMatches>{}</TotalMatches><UpdateID>{}</UpdateID></u:BrowseResponse></s:Body></s:Envelope>", summary.visited, summary.matched, context.update_id)?;
+    write!(&mut response, "</Result><NumberReturned>{returned}</NumberReturned><TotalMatches>{total}</TotalMatches><UpdateID>{}</UpdateID></u:BrowseResponse></s:Body></s:Envelope>", context.update_id)?;
     Ok(response.into_bytes())
 }
