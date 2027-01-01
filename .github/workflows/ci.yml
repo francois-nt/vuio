@@ -260,11 +260,13 @@ jobs:
           RUSTC_WRAPPER: sccache
         run: |
           for feature in casting dashboard diagnostics mcp mediainfo metadata web-ui radio \
-                         demux transcode transcode-ac3 transcode-dts transcode-aac; do
+                         custom-device-icon demux transcode transcode-ac3 transcode-dts transcode-aac; do
             echo "::group::$feature"
             cargo check -p vuio-core --no-default-features --features "$feature"
             echo "::endgroup::"
           done
+      - name: Test custom UPnP device icons
+        run: cargo test -p vuio-core --no-default-features --features custom-device-icon --test upnp_description_tests
       # The transcode features are on by default, which makes their *absence*
       # the path that rots unnoticed. Everything else here proves a feature
       # builds; this proves the server still builds and behaves without one.

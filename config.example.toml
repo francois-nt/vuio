@@ -19,7 +19,8 @@ uuid = "129c3ee9-4fd2-45ea-9f11-7a15e6d831ef"
 # Address written into the media URLs handed to clients. Detected when omitted;
 # usually only needed in Docker, where the container cannot see its host address.
 # ip = "192.168.1.126"
-# UPnP device icon. Set this in the TOML file. Relative paths start beside this file.
+# Custom UPnP device icon. Requires the custom-device-icon Cargo feature.
+# Relative paths start beside this file.
 # Omit to use the built-in logo. Unreadable or invalid PNGs also use the built-in logo.
 # icon_path = "/etc/vuio/icon.png"
 

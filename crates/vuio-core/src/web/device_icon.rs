@@ -1,9 +1,12 @@
+use std::path::Path;
+
+#[cfg(feature = "custom-device-icon")]
 use std::{
     fs::{self, File},
     io::{Cursor, Read},
-    path::Path,
 };
 
+#[cfg(feature = "custom-device-icon")]
 use anyhow::{ensure, Result};
 use axum::{extract::State, http::header, response::IntoResponse};
 use bytes::Bytes;
@@ -31,6 +34,7 @@ pub(crate) struct DeviceIcon {
 
 impl DeviceIcon {
     /// Loads the configured PNG once and falls back to the built-in logo on error.
+    #[cfg(feature = "custom-device-icon")]
     pub(crate) fn load(config_directory: &Path, icon_path: Option<&str>) -> Self {
         let Some(icon_path) = icon_path else {
             return DEFAULT_ICON;
@@ -49,7 +53,14 @@ impl DeviceIcon {
         }
     }
 
+    /// Returns the built-in logo when custom icon support is disabled.
+    #[cfg(not(feature = "custom-device-icon"))]
+    pub(crate) fn load(_: &Path, _: Option<&str>) -> Self {
+        DEFAULT_ICON
+    }
+
     /// Validates the PNG before publishing the original bytes and their metadata.
+    #[cfg(feature = "custom-device-icon")]
     fn read_png(path: &Path) -> Result<Self> {
         ensure!(fs::metadata(path)?.is_file(), "icon is not a regular file");
         let max_bytes = png::Limits::default().bytes;

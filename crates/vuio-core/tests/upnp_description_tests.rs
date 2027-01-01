@@ -1,5 +1,6 @@
 mod common;
 
+#[cfg(feature = "custom-device-icon")]
 use std::{io::Cursor, path::Path, sync::Arc};
 
 use axum::{
@@ -8,20 +9,23 @@ use axum::{
     Router,
 };
 use tower::ServiceExt;
-use vuio_core::{
-    config::AppConfig,
-    state::LiveConfig,
-    web::{create_router, Surface},
-};
+use vuio_core::web::{create_router, Surface};
+#[cfg(feature = "custom-device-icon")]
+use vuio_core::{config::AppConfig, state::LiveConfig};
 
 const DEFAULT_LOGO: &[u8] = include_bytes!("../assets/logo.png");
 
 /// Checks that the UPnP description advertises the expected PNG and its actual metadata.
 async fn assert_advertised_icon(router: &Router, bytes: &[u8]) {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    let info = decoder.read_header_info().unwrap();
-    let (width, height) = (info.width, info.height);
-    let depth = info.color_type.samples() * usize::from(info.bit_depth as u8);
+    #[cfg(feature = "custom-device-icon")]
+    let (width, height, depth) = {
+        let mut decoder = png::Decoder::new(Cursor::new(bytes));
+        let info = decoder.read_header_info().unwrap();
+        let depth = info.color_type.samples() * usize::from(info.bit_depth as u8);
+        (info.width, info.height, depth)
+    };
+    #[cfg(not(feature = "custom-device-icon"))]
+    let (width, height, depth) = (1254, 1254, 32);
 
     let request = Request::get("/description.xml")
         .body(Body::empty())
@@ -51,6 +55,7 @@ async fn assert_advertised_icon(router: &Router, bytes: &[u8]) {
 }
 
 /// Writes a small RGB PNG for the override tests.
+#[cfg(feature = "custom-device-icon")]
 fn write_icon(path: &Path) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, 2, 3);
@@ -70,6 +75,7 @@ async fn uses_the_embedded_logo_when_no_icon_is_configured() {
     assert_advertised_icon(&router, DEFAULT_LOGO).await;
 }
 
+#[cfg(feature = "custom-device-icon")]
 #[tokio::test]
 async fn loads_custom_icons_and_falls_back_when_an_override_cannot_be_loaded() {
     let temp = tempfile::tempdir().unwrap();
