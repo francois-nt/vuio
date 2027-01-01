@@ -1,8 +1,10 @@
 use super::*;
+use crate::platform::filesystem::media_path_under_root;
 
 #[derive(Debug, Clone)]
 pub struct ScanPolicy {
     pub root: PathBuf,
+    library_root: PathBuf,
     pub recursive: bool,
     pub case_sensitive: bool,
     extensions: HashSet<String>,
@@ -22,6 +24,7 @@ impl ScanPolicy {
             .collect();
         Self {
             root: PathBuf::from(&directory.path),
+            library_root: PathBuf::from(&directory.path),
             recursive: directory.recursive,
             case_sensitive: directory.case_sensitive.unwrap_or_else(|| {
                 detect_case_sensitivity(Path::new(&directory.path)).unwrap_or_else(|| {
@@ -47,6 +50,7 @@ impl ScanPolicy {
     pub fn platform_default(root: &Path, recursive: bool) -> Self {
         Self {
             root: root.to_path_buf(),
+            library_root: root.to_path_buf(),
             recursive,
             case_sensitive: detect_case_sensitivity(root).unwrap_or(!cfg!(target_os = "windows")),
             extensions: crate::platform::filesystem::get_supported_extensions()
@@ -71,6 +75,27 @@ impl ScanPolicy {
         let mut policy = self.clone();
         policy.root = root.to_path_buf();
         policy
+    }
+
+    /// Convert a library path to its visible index path.
+    pub(crate) fn index_path(&self, path: &Path) -> PathBuf {
+        let relative = path
+            .components()
+            .skip(self.library_root.components().count())
+            .collect::<PathBuf>();
+        media_path_under_root(&self.library_root, &relative)
+    }
+
+    /// Express the scope and owning library in the same form as the index.
+    pub(super) fn indexed(mut self) -> Self {
+        self.root = self.index_path(&self.root);
+        self.library_root = self.index_path(&self.library_root);
+        self
+    }
+
+    /// Return the root that owns the current scan scope.
+    pub(super) fn library_root(&self) -> &Path {
+        &self.library_root
     }
 
     pub fn for_path<'a>(policies: &'a [Self], path: &Path) -> Option<&'a Self> {
@@ -133,8 +158,8 @@ impl ScanPolicy {
     }
 
     fn is_excluded(&self, path: &Path) -> bool {
-        let skip = if self.path_starts_with(path, &self.root) {
-            self.root.components().count()
+        let skip = if self.path_starts_with(path, &self.library_root) {
+            self.library_root.components().count()
         } else {
             0
         };

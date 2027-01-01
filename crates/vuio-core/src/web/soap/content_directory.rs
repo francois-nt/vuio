@@ -115,9 +115,10 @@ impl ContentDirectoryHandler {
         // The folder the id names, if it is on disk and its library is mounted.
         // Configured/removable roots are hidden while unavailable; the watcher
         // recovery loop rescans and republishes them when they return.
-        let browse_path = folder_on_disk(state, &monitored_dirs, path_prefix_str).filter(|path| {
-            path.is_dir() && !unavailable_roots.iter().any(|root| path.starts_with(root))
-        });
+        let browse_path =
+            folder_on_disk(state, &monitored_dirs, path_prefix_str).filter(|(path, _)| {
+                path.is_dir() && !unavailable_roots.iter().any(|root| path.starts_with(root))
+            });
 
         // If there are multiple monitored directories and we are at the root, return virtual folders
         let containers = if path_prefix_str.is_empty() && monitored_dirs.len() > 1 {
@@ -149,20 +150,7 @@ impl ContentDirectoryHandler {
                 );
             }
             containers
-        } else if let Some(browse_path) = browse_path.as_deref() {
-            // Apply canonical path normalization to match how paths are stored in the database
-            let canonical_browse_path = match state
-                .filesystem_manager
-                .get_canonical_path(browse_path)
-            {
-                Ok(canonical) => std::path::PathBuf::from(canonical),
-                Err(e) => {
-                    warn!("Failed to get canonical path for browse request '{}': {}, using basic normalization", browse_path.display(), e);
-                    state.web_metrics.record_error();
-                    state.filesystem_manager.normalize_path(browse_path)
-                }
-            };
-
+        } else if let Some((_, indexed_path)) = browse_path {
             let requested_count = browse_page_limit(params);
             let bookmarks = if matches!(
                 client,
@@ -182,7 +170,7 @@ impl ContentDirectoryHandler {
                 bookmarks,
                 transcode: crate::web::transcode_advert(state),
             };
-            let canonical_parent = canonical_browse_path.to_string_lossy().into_owned();
+            let canonical_parent = indexed_path.to_string_lossy().into_owned();
             let mime_family = media_type_filter.to_owned();
             let object_id = params.object_id.clone();
             let starting_index = params.starting_index as usize;

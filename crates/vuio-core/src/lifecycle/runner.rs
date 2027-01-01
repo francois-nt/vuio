@@ -284,6 +284,8 @@ where
     // Supervised rather than started once, so watch_for_changes can be toggled without
     // a restart.
     let monitoring_watcher = file_watcher.clone();
+    let scanner = Arc::new(MediaScanner::with_database(database.clone()));
+    let monitoring_scanner = scanner.clone();
     let monitoring_state = app_state.clone();
     let monitoring_cancellation = cancellation.clone();
     services.spawn(async move {
@@ -292,6 +294,7 @@ where
             supervisor::run_monitoring_supervisor(
                 monitoring_watcher,
                 monitoring_state,
+                monitoring_scanner,
                 monitoring_cancellation,
             )
             .await,
@@ -345,7 +348,7 @@ where
     // Scan only after the watcher and listeners are active. This closes the startup blind
     // window: a download that lands while the scan is running is either found
     // by the scan or delivered by the watcher (and duplicate upserts are safe).
-    if let Err(e) = initialize_media_library(&app_state).await {
+    if let Err(e) = initialize_media_library(&app_state, &scanner).await {
         error!("Failed to initialize media library: {}", e);
         return Err(e);
     }
@@ -356,6 +359,7 @@ where
         config_manager.clone(),
         file_watcher.clone(),
         app_state.clone(),
+        scanner,
         cancellation.clone(),
     )
     .await?;

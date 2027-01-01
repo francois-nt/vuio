@@ -14,6 +14,7 @@ use crate::database::sqlite::directory::{prune, DirectoryDelta};
 use crate::database::sqlite::schema::time_to_seconds;
 use crate::database::sqlite::SqliteDatabase;
 use crate::database::{MediaFile, RemovalSummary};
+use crate::platform::filesystem::media_index_key;
 
 /// Insert one record. `?40` is an explicit id (a move keeping its record) or
 /// NULL, which draws a fresh one.
@@ -354,8 +355,8 @@ impl SqliteDatabase {
         }
         let moves = moves
             .iter()
-            .map(|(id, path)| Ok((*id, Self::canonical_string(path)?)))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|(id, path)| (*id, media_index_key(path)))
+            .collect::<Vec<_>>();
         let updated_at = time_to_seconds(SystemTime::now());
 
         self.transact(move |transaction| {
@@ -425,8 +426,8 @@ impl SqliteDatabase {
         }
         let canonical = paths
             .iter()
-            .map(|path| Self::canonical_string(path))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|path| media_index_key(path))
+            .collect::<Vec<_>>();
 
         self.transact(move |transaction| {
             let mut delta = DirectoryDelta::new();
@@ -453,7 +454,7 @@ impl SqliteDatabase {
         &self,
         path: &Path,
     ) -> Result<RemovalSummary> {
-        let prefix = Self::canonical_string(path)?;
+        let prefix = media_index_key(path);
 
         self.transact(move |transaction| {
             let (start, end) = SqliteDatabase::subtree_range(&prefix);

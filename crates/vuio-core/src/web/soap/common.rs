@@ -1,20 +1,23 @@
 use super::*;
+use crate::platform::filesystem::media_path_under_root;
 use crate::web::object_id::FolderPath;
 
 /// The folder on disk that the path of a folder id names (the part after
 /// `video/`, `image/` or `audio/folders/`), or `None` if no listing could have
 /// minted that id. A leading `d<n>` picks library `n`; see `web::object_id`.
+/// The second path is the corresponding index key.
 pub(super) fn folder_on_disk<D: DatabaseManager + 'static>(
     state: &AppState<D>,
     libraries: &[crate::config::MonitoredDirectoryConfig],
     path: &str,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, PathBuf)> {
     let folder = FolderPath::parse(path, libraries.len())?;
     let root = match folder.library.and_then(|index| libraries.get(index)) {
         Some(library) => PathBuf::from(&library.path),
         None => state.current_config().get_primary_media_dir(),
     };
-    Some(folder.under(root))
+    let indexed = media_path_under_root(&root, &folder.relative);
+    Some((folder.under(root), indexed))
 }
 
 /// What a folder id's path calls the folder: its decoded name, or for a bare

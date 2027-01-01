@@ -1,12 +1,13 @@
 use super::super::*;
+use crate::platform::filesystem::create_platform_path_normalizer;
 
 /// A library root in the form the index stores paths in.
 ///
 /// Falls back to the path as written when it cannot be resolved — the caller treats a
 /// match against either form as belonging to the library, so a failure here can only
 /// make the comparison more conservative, never less.
-fn canonical_root(path: &Path) -> PathBuf {
-    crate::platform::filesystem::create_platform_path_normalizer()
+pub(in crate::lifecycle) fn canonical_root(path: &Path) -> PathBuf {
+    create_platform_path_normalizer()
         .to_canonical(path)
         .map(PathBuf::from)
         .unwrap_or_else(|_| path.to_path_buf())
@@ -294,7 +295,10 @@ pub(in crate::lifecycle) async fn reconcile_unavailable_media_roots<D: DatabaseM
         let past_grace = grace_secs > 0 && now.saturating_sub(unavailable_since) >= grace_secs;
         if cleanup_enabled && !permission_denied && past_grace {
             removed += database.remove_derived_content_by_source(root).await?;
-            removed += database.remove_media_under_path(root).await?.removed_files;
+            removed += database
+                .remove_media_under_path(&canonical_root(root))
+                .await?
+                .removed_files;
         } else if !cleanup_enabled && !permission_denied && past_grace {
             debug!(
                 "Library {} has been offline past its grace period; keeping its index \
@@ -361,9 +365,10 @@ pub(crate) async fn refresh_unavailable_roots<D: DatabaseManager>(
 /// Refresh the startup library and retire responses served while it was loading.
 pub(in crate::lifecycle) async fn initialize_media_library<D: DatabaseManager + 'static>(
     app_state: &AppState<D>,
+    scanner: &MediaScanner<D>,
 ) -> anyhow::Result<()> {
     let config = app_state.current_config();
-    perform_initial_media_scan(&config, &app_state.database).await?;
+    perform_initial_media_scan(&config, &app_state.database, scanner).await?;
     refresh_unavailable_roots(app_state).await?;
 
     // Referenced media must be indexed before playlists are imported.
@@ -382,6 +387,7 @@ pub(in crate::lifecycle) async fn initialize_media_library<D: DatabaseManager + 
 pub(in crate::lifecycle) async fn perform_initial_media_scan<D: DatabaseManager + 'static>(
     config: &AppConfig,
     database: &Arc<D>,
+    scanner: &MediaScanner<D>,
 ) -> anyhow::Result<()> {
     info!("Performing initial media scan...");
 
@@ -412,7 +418,6 @@ pub(in crate::lifecycle) async fn perform_initial_media_scan<D: DatabaseManager 
         }
         info!("Full media scan enabled - scanning all directories");
 
-        let scanner = media::MediaScanner::with_database(database.clone());
         let mut total_changes = 0;
         let mut total_files_scanned = 0;
 
@@ -524,15 +529,16 @@ pub(in crate::lifecycle) async fn perform_initial_playlist_scan<D: DatabaseManag
         }
 
         info!("Scanning for playlists in: {}", dir_config.path);
+        let indexed_root = canonical_root(&dir_path);
 
         let playlist_ids = if dir_config.recursive {
             database
-                .scan_and_import_playlists_recursive(&dir_path)
+                .scan_and_import_playlists_recursive(&indexed_root)
                 .await
                 .with_context(|| format!("Failed to scan playlists in: {}", dir_config.path))?
         } else {
             database
-                .scan_and_import_playlists(&dir_path)
+                .scan_and_import_playlists(&indexed_root)
                 .await
                 .with_context(|| format!("Failed to scan playlists in: {}", dir_config.path))?
         };

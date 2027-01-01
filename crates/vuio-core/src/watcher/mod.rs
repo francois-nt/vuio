@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use notify::{RecommendedWatcher, RecursiveMode};
+use notify::{Config as NotifyConfig, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{
     new_debouncer_opt, Config, DebounceEventResult, DebouncedEvent, Debouncer,
 };
@@ -433,7 +433,9 @@ impl CrossPlatformWatcher {
         // leaves out access (open/close) events: `convert_watcher_events`
         // discards those anyway.
         let debouncer = new_debouncer_opt(
-            Config::default().with_timeout(self.debounce_duration),
+            Config::default()
+                .with_timeout(self.debounce_duration)
+                .with_notify_config(NotifyConfig::default().with_follow_symlinks(false)),
             move |result: DebounceEventResult| {
                 match result {
                     Ok(events) => {

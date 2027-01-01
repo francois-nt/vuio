@@ -1,12 +1,9 @@
 use crate::{
     config::{AppConfig, ConfigChangeEvent, ConfigManager},
     database::{self, DatabaseBackend, DatabaseManager},
-    logging, media,
-    platform::{
-        self,
-        filesystem::{create_platform_filesystem_manager, create_platform_path_normalizer},
-        PlatformInfo,
-    },
+    logging,
+    media::{self, MediaScanner},
+    platform::{self, filesystem::create_platform_filesystem_manager, PlatformInfo},
     ssdp,
     state::AppState,
     watcher::{CrossPlatformWatcher, FileSystemEvent, FileSystemWatcher, MediaRenameKind},
@@ -119,10 +116,12 @@ mod tests {
                 .unwrap(),
         );
         database.initialize().await.unwrap();
+        let scanner = MediaScanner::with_database(database.clone());
         for (filename, _) in downloads {
             let completed = temp.path().join(filename);
             tokio::fs::write(&completed, b"media").await.unwrap();
-            index_media_file_path(&database, &completed, None)
+            let indexed = canonical_root(temp.path()).join(filename);
+            index_media_file_path(&database, &scanner, &completed, indexed, None)
                 .await
                 .unwrap();
         }

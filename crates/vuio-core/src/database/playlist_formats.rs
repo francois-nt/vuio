@@ -1,10 +1,13 @@
 use anyhow::{anyhow, Result};
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tracing::{debug, warn};
 
 use crate::database::{DatabaseManager, MediaFile, Playlist};
+use crate::platform::filesystem::{
+    create_platform_path_normalizer, directory_link_loops, media_index_key,
+};
 
 /// Supported playlist file formats
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +63,7 @@ impl PlaylistFileManager {
         });
 
         let base_dir = file_path.parent().unwrap_or_else(|| Path::new(""));
-        let source_path = crate::platform::filesystem::create_platform_path_normalizer()
+        let source_path = create_platform_path_normalizer()
             .to_canonical(file_path)
             .unwrap_or_else(|_| file_path.to_string_lossy().to_string());
 
@@ -313,6 +316,7 @@ impl PlaylistFileManager {
         source_path: Option<&str>,
     ) -> Result<Vec<(i64, u32)>> {
         let mut media_file_entries = Vec::new();
+        let normalizer = create_platform_path_normalizer();
         // Only IDs survive resolution. Do not retain the full metadata and
         // duplicate paths for every entry of a library-sized playlist at once.
         for entries in file_paths_with_positions.chunks(512) {
@@ -348,7 +352,15 @@ impl PlaylistFileManager {
 
             for (file_path_str, position) in entries {
                 let file_path = Path::new(file_path_str);
-                if let Some(&file_id) = path_to_file.get(file_path) {
+                let key = media_index_key(file_path);
+                let id = path_to_file.get(Path::new(&key)).copied().or_else(|| {
+                    if is_http_stream(file_path_str) {
+                        return None;
+                    }
+                    let target = normalizer.to_canonical(file_path).ok()?;
+                    path_to_file.get(Path::new(&target)).copied()
+                });
+                if let Some(file_id) = id {
                     media_file_entries.push((file_id, *position));
                 } else {
                     warn!("File not found in media database: {}", file_path.display());
@@ -441,6 +453,17 @@ impl PlaylistFileManager {
                 let path = entry.path();
 
                 if path.is_dir() {
+                    if path.is_symlink()
+                        && path.strip_prefix(directory).is_ok_and(|relative| {
+                            directory_link_loops(&path, relative.components().count())
+                        })
+                    {
+                        warn!(
+                            "Skipping playlist scan through cyclic directory link {}",
+                            path.display()
+                        );
+                        continue;
+                    }
                     // Skip hidden directories
                     if path
                         .file_name()
@@ -490,7 +513,7 @@ impl PlaylistFileManager {
         })?;
 
         let file_content = fs::read_to_string(file_path)?;
-        let playlist_path_str = crate::platform::filesystem::create_platform_path_normalizer()
+        let playlist_path_str = create_platform_path_normalizer()
             .to_canonical(file_path)
             .unwrap_or_else(|_| file_path.to_string_lossy().to_string());
 
@@ -660,16 +683,21 @@ fn resolve_playlist_path(base_dir: &Path, track_path_str: &str) -> PathBuf {
         base_dir.join(raw_path)
     };
 
-    if let Ok(canonical) = std::fs::canonicalize(&absolute_path) {
+    if !absolute_path
+        .components()
+        .any(|part| part == Component::ParentDir)
+    {
+        absolute_path.components().collect()
+    } else if let Ok(canonical) = fs::canonicalize(&absolute_path) {
         canonical
     } else {
         let mut components = Vec::new();
         for component in absolute_path.components() {
             match component {
-                std::path::Component::ParentDir => {
+                Component::ParentDir => {
                     components.pop();
                 }
-                std::path::Component::CurDir => {}
+                Component::CurDir => {}
                 c => components.push(c),
             }
         }

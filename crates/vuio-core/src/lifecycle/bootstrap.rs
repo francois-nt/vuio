@@ -6,6 +6,7 @@ pub(super) async fn start_platform_adaptation<D: DatabaseManager + 'static>(
     config_manager: Arc<ConfigManager>,
     watcher: Arc<CrossPlatformWatcher>,
     app_state: AppState<D>,
+    scanner: Arc<MediaScanner<D>>,
     cancellation: CancellationToken,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     info!("Starting platform adaptation services...");
@@ -67,8 +68,11 @@ pub(super) async fn start_platform_adaptation<D: DatabaseManager + 'static>(
                                         {
                                             error!("Failed to remove derived content for removed root {}: {}", path.display(), error);
                                         }
-                                        if let Err(error) = app_state.database.remove_media_under_path(path).await {
+                                        let indexed_root = canonical_root(path);
+                                        if let Err(error) = app_state.database.remove_media_under_path(&indexed_root).await {
                                             error!("Failed to remove indexed content for removed root {}: {}", path.display(), error);
+                                        } else {
+                                            scanner.forget_links_under(&indexed_root).await;
                                         }
                                         if let Err(error) = app_state.database.remove_root_availability(path).await {
                                             error!("Failed to remove availability state for removed root {}: {}", path.display(), error);
@@ -87,7 +91,6 @@ pub(super) async fn start_platform_adaptation<D: DatabaseManager + 'static>(
                                             if let Err(error) = watcher.add_watch_policy(policy.clone()).await {
                                                 warn!("Failed to add watch {}: {}", path.display(), error);
                                             } else {
-                                                let scanner = media::MediaScanner::with_database(app_state.database.clone());
                                                 let scan = if root.recursive {
                                                     scanner.scan_directory_recursive_with_policy(&policy).await
                                                 } else {
@@ -112,7 +115,6 @@ pub(super) async fn start_platform_adaptation<D: DatabaseManager + 'static>(
                                         if root.is_dir()
                                             && removed.iter().any(|removed| root.starts_with(removed))
                                         {
-                                            let scanner = media::MediaScanner::with_database(app_state.database.clone());
                                             if let Err(error) = scanner.scan_directory_recursive(&root).await {
                                                 warn!("Failed to restore nested root {}: {}", root.display(), error);
                                             }

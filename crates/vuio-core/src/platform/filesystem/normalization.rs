@@ -1,4 +1,5 @@
 use super::*;
+use std::fs::canonicalize;
 
 pub trait PathNormalizer: Send + Sync {
     /// Convert any path to canonical database format (lowercase, absolute paths with forward slashes)
@@ -176,7 +177,7 @@ impl UnixPathNormalizer {
         let mut current = path;
 
         while !current.as_os_str().is_empty() {
-            if let Ok(canonical) = std::fs::canonicalize(current) {
+            if let Ok(canonical) = canonicalize(current) {
                 resolved_path = canonical;
                 break;
             }
@@ -255,4 +256,40 @@ pub fn create_platform_path_normalizer() -> Box<dyn PathNormalizer> {
     {
         Box::new(UnixPathNormalizer::new())
     }
+}
+
+/// Format an index path while preserving links below the configured root.
+pub(crate) fn media_index_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    if !text.contains("://") {
+        return WindowsPathNormalizer::new()
+            .to_canonical(path)
+            .unwrap_or_else(|_| text.into_owned());
+    }
+    text.into_owned()
+}
+
+/// Resolve the library root while keeping each visible component below it.
+pub(crate) fn media_path_under_root(root: &Path, relative: &Path) -> PathBuf {
+    let root = create_platform_path_normalizer()
+        .to_canonical(root)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.to_path_buf());
+    if relative.as_os_str().is_empty() {
+        root
+    } else {
+        PathBuf::from(media_index_key(&root.join(relative)))
+    }
+}
+
+/// Check a directory link against the resolved ancestors inside the walk.
+pub(crate) fn directory_link_loops(path: &Path, depth: usize) -> bool {
+    let Ok(target) = canonicalize(path) else {
+        return false;
+    };
+    path.ancestors()
+        .skip(1)
+        .take(depth)
+        .any(|ancestor| canonicalize(ancestor).is_ok_and(|parent| parent == target))
 }
