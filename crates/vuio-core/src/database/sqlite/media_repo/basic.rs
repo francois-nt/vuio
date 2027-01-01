@@ -12,6 +12,7 @@ use crate::database::sqlite::schema::{
 };
 use crate::database::sqlite::SqliteDatabase;
 use crate::database::{FileFingerprint, FileLocation, MediaDirectory, MediaFile, MediaFileQuery};
+use crate::platform::filesystem::media_index_key;
 
 impl SqliteDatabase {
     pub(in crate::database::sqlite) async fn store_media_file_impl(
@@ -85,13 +86,14 @@ impl SqliteDatabase {
         &self,
         path: &Path,
     ) -> Result<Option<MediaFile>> {
-        let path = Self::canonical_string(path)?;
+        let key = media_index_key(path);
+        let canonical = Self::canonical_string(path)?;
         self.execute_read(move |connection| {
             Ok(connection
                 .prepare_cached(&format!(
-                    "SELECT {MEDIA_COLUMNS} FROM media_files WHERE path = ?"
+                    "SELECT {MEDIA_COLUMNS} FROM media_files WHERE path IN (?1, ?2) ORDER BY path = ?1 DESC LIMIT 1"
                 ))?
-                .query_row([&path], schema::media_file_from_row)
+                .query_row([&key, &canonical], schema::media_file_from_row)
                 .optional()?)
         })
         .await
@@ -204,19 +206,19 @@ impl SqliteDatabase {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let canonical = paths
+        let keys = paths
             .iter()
-            .map(|path| Self::canonical_string(path))
+            .map(|path| Ok((media_index_key(path), Self::canonical_string(path)?)))
             .collect::<Result<Vec<_>>>()?;
 
         self.execute_read(move |connection| {
             let mut statement = connection.prepare_cached(&format!(
-                "SELECT {MEDIA_COLUMNS} FROM media_files WHERE path = ?"
+                "SELECT {MEDIA_COLUMNS} FROM media_files WHERE path IN (?1, ?2) ORDER BY path = ?1 DESC LIMIT 1"
             ))?;
-            let mut files = Vec::with_capacity(canonical.len());
-            for path in &canonical {
+            let mut files = Vec::with_capacity(keys.len());
+            for (key, canonical) in &keys {
                 if let Some(file) = statement
-                    .query_row([path], schema::media_file_from_row)
+                    .query_row([key, canonical], schema::media_file_from_row)
                     .optional()?
                 {
                     files.push(file);
@@ -231,7 +233,7 @@ impl SqliteDatabase {
         &self,
         directory: &Path,
     ) -> Result<Vec<MediaFile>> {
-        let directory = Self::canonical_string(directory)?;
+        let directory = media_index_key(directory);
         self.query_media(MediaFileQuery::Directory {
             path: directory,
             mime_family: None,
@@ -244,7 +246,7 @@ impl SqliteDatabase {
         parent: &Path,
         media_type_filter: &str,
     ) -> Result<(Vec<MediaDirectory>, Vec<MediaFile>)> {
-        let parent = Self::canonical_string(parent)?;
+        let parent = media_index_key(parent);
         let filter = media_type_filter.to_owned();
 
         let directories = self

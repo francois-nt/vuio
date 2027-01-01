@@ -208,23 +208,12 @@ pub(super) async fn count_media_folder_children<D: DatabaseManager + 'static>(
             .count();
     }
 
-    let Some(browse_path) = folder_on_disk(state, &monitored_dirs, path_prefix_str) else {
+    let Some(canonical_parent) =
+        indexed_folder(state, &monitored_dirs, &unavailable_roots, path_prefix_str)
+    else {
         return 0;
     };
 
-    if !browse_path.is_dir()
-        || unavailable_roots
-            .iter()
-            .any(|root| browse_path.starts_with(root))
-    {
-        return 0;
-    }
-
-    let canonical_browse_path = match state.filesystem_manager.get_canonical_path(&browse_path) {
-        Ok(canonical) => PathBuf::from(canonical),
-        Err(_) => state.filesystem_manager.normalize_path(&browse_path),
-    };
-    let canonical_parent = canonical_browse_path.to_string_lossy().into_owned();
     let mime_family = media_type_filter.to_owned();
     let database = state.database.clone();
     match database

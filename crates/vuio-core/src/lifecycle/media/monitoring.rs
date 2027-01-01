@@ -4,6 +4,7 @@ use super::super::*;
 pub(in crate::lifecycle) async fn start_file_monitoring<D: DatabaseManager + 'static>(
     watcher: Arc<CrossPlatformWatcher>,
     app_state: AppState<D>,
+    scanner: Arc<MediaScanner<D>>,
     cancellation: CancellationToken,
 ) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
     if !app_state.current_config().media.watch_for_changes {
@@ -72,7 +73,7 @@ pub(in crate::lifecycle) async fn start_file_monitoring<D: DatabaseManager + 'st
                 }
                 event = event_receiver.recv() => {
                     let Some(event) = event else { break; };
-                    if let Err(e) = handle_file_system_event(event, &app_state_clone).await {
+                    if let Err(e) = handle_file_system_event(event, &app_state_clone, &scanner).await {
                         warn!("Failed to handle file system event (will reconcile on periodic sweep): {}", e);
                     }
                 }
@@ -148,7 +149,6 @@ pub(in crate::lifecycle) async fn start_file_monitoring<D: DatabaseManager + 'st
                         info!("Sweeping every library root (full rescan interval reached)");
                     }
 
-                    let scanner = media::MediaScanner::with_database(app_state_clone.database.clone());
                     for root in &configured_roots {
                         let path = PathBuf::from(&root.path);
                         let policy = media::ScanPolicy::from_config(&app_state_clone.current_config(), root);

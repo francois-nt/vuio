@@ -1,4 +1,7 @@
 use super::super::*;
+use crate::media::ScanPolicy;
+use std::{io::ErrorKind, slice::from_ref};
+use tokio::fs;
 
 /// Increment the content update ID to notify DLNA clients of changes
 pub(in crate::lifecycle) async fn increment_content_update_id<D: DatabaseManager + 'static>(
@@ -128,19 +131,69 @@ pub(in crate::lifecycle) async fn update_subtitle_index<D: DatabaseManager + 'st
 /// playlist entries and scraped metadata hang off the identifier.
 pub(in crate::lifecycle) async fn index_media_file_path<D: DatabaseManager + 'static>(
     database: &Arc<D>,
+    scanner: &MediaScanner<D>,
     path: &Path,
+    indexed_path: PathBuf,
     keep: Option<i64>,
 ) -> anyhow::Result<i64> {
-    let scanner = media::MediaScanner::with_database(database.clone());
-    let mut media_file = scanner.create_media_file_from_path(path).await?;
+    let mut media_file = scanner.read_indexed_media(path, indexed_path).await?;
     media_file.id = keep;
 
-    database
-        .bulk_store_media_files(&[media_file])
+    let id = database
+        .bulk_store_canonical_media_files(from_ref(&media_file))
         .await?
         .into_iter()
         .next()
-        .ok_or_else(|| anyhow::anyhow!("media upsert returned no ID for {}", path.display()))
+        .ok_or_else(|| anyhow::anyhow!("media upsert returned no ID for {}", path.display()))?;
+    if path.is_symlink() {
+        scanner.record_file_link(&media_file.path).await;
+    }
+    Ok(id)
+}
+
+/// Refresh the catalogue entries that still resolve to the changed target.
+async fn refresh_linked_entries<D: DatabaseManager + 'static>(
+    path: &Path,
+    indexed_path: &Path,
+    scanner: &MediaScanner<D>,
+    app_state: &AppState<D>,
+) -> anyhow::Result<()> {
+    let Ok(target) = fs::canonicalize(path).await else {
+        return Ok(());
+    };
+    for alias in scanner.paths_linked_to(&target).await {
+        if alias == indexed_path
+            || !fs::canonicalize(&alias)
+                .await
+                .is_ok_and(|current| current == target)
+        {
+            continue;
+        }
+        let Some(existing) = app_state
+            .database
+            .get_file_by_path(&alias)
+            .await?
+            .filter(|file| file.path == alias)
+        else {
+            continue;
+        };
+        match index_media_file_path(
+            &app_state.database,
+            scanner,
+            &alias,
+            alias.clone(),
+            existing.id,
+        )
+        .await
+        {
+            Ok(_) => app_state.lifecycle_stats.record_files_processed(1),
+            Err(error) => warn!(
+                "Failed to refresh media link {}: {error:#}",
+                alias.display()
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// Rewrite `path`'s `from` prefix as `to`, at a component boundary.
@@ -176,6 +229,7 @@ async fn remove_indexed_path<D: DatabaseManager + 'static>(
     path: &Path,
     is_directory: Option<bool>,
     app_state: &AppState<D>,
+    scanner: &MediaScanner<D>,
 ) -> anyhow::Result<()> {
     let derived_removed = app_state
         .database
@@ -188,6 +242,7 @@ async fn remove_indexed_path<D: DatabaseManager + 'static>(
         .inspect_err(|_| {
             app_state.lifecycle_stats.record_error();
         })?;
+    scanner.forget_links_under(path).await;
     app_state
         .lifecycle_stats
         .record_files_processed(summary.removed_files as u64);
@@ -207,22 +262,58 @@ async fn remove_indexed_path<D: DatabaseManager + 'static>(
 pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 'static>(
     event: FileSystemEvent,
     app_state: &AppState<D>,
+    scanner: &MediaScanner<D>,
 ) -> anyhow::Result<()> {
     let database = &app_state.database;
     let stats = &app_state.lifecycle_stats;
-    let policies = media::ScanPolicy::policies(&app_state.current_config());
+    let policies = ScanPolicy::policies(&app_state.current_config());
 
     // Record event handling with atomic counter
     stats.record_event_handled();
 
+    let index_path = |path: &Path| {
+        ScanPolicy::for_path(&policies, path)
+            .map_or_else(|| path.to_path_buf(), |policy| policy.index_path(path))
+    };
+    let event = match event {
+        FileSystemEvent::Modified(path) if path.is_symlink() && path.is_dir() => {
+            FileSystemEvent::Created(path)
+        }
+        FileSystemEvent::Renamed { from, to } if to.is_symlink() => {
+            let from_key = index_path(&from);
+            let to_key = index_path(&to);
+            let replacing = if to.is_dir() {
+                !database
+                    .load_file_fingerprints_under(&to_key.to_string_lossy(), None, 1)
+                    .await?
+                    .is_empty()
+            } else {
+                database
+                    .get_file_by_path(&to_key)
+                    .await?
+                    .is_some_and(|file| file.path == to_key)
+            };
+            if from_key != to_key && replacing {
+                // Retargeting keeps the existing entries at the destination.
+                if ScanPolicy::for_path(&policies, &from).is_some() {
+                    remove_indexed_path(&from_key, Some(false), app_state, scanner).await?;
+                }
+                FileSystemEvent::Created(to)
+            } else {
+                FileSystemEvent::Renamed { from, to }
+            }
+        }
+        event => event,
+    };
+
     match event {
         FileSystemEvent::Created(path) => {
-            let policy = media::ScanPolicy::for_path(&policies, &path).cloned();
+            let policy = ScanPolicy::for_path(&policies, &path).cloned();
             let Some(policy) = policy else {
                 return Ok(());
             };
             if is_srt_path(&path) {
-                update_subtitle_index(&path, true, app_state).await?;
+                update_subtitle_index(&index_path(&path), true, app_state).await?;
                 return Ok(());
             }
             // Check if this is a directory or a file
@@ -233,7 +324,6 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
                 info!("Directory created: {}", path.display());
 
                 // Scan the new directory for media files using bulk operations
-                let scanner = media::MediaScanner::with_database(database.clone());
                 match scanner
                     .scan_directory_recursive_with_policy(&policy.for_subtree(&path))
                     .await
@@ -255,7 +345,7 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
                               scan_result.new, path.display());
 
                         // Increment update ID to notify DLNA clients
-                        if scan_result.new > 0 {
+                        if scan_result.total_changes() > 0 {
                             increment_content_update_id(app_state).await;
                         }
                     }
@@ -277,7 +367,17 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
                     return Ok(());
                 }
 
-                index_media_file_path(database, &path, None).await?;
+                let key = policy.index_path(&path);
+                if !path.is_file() {
+                    if path.is_symlink()
+                        && matches!(fs::metadata(&path).await, Err(error) if error.kind() == ErrorKind::NotFound)
+                    {
+                        remove_indexed_path(&key, None, app_state, scanner).await?;
+                    }
+                    return Ok(());
+                }
+                index_media_file_path(database, scanner, &path, key.clone(), None).await?;
+                refresh_linked_entries(&path, &key, scanner, app_state).await?;
 
                 // Record atomic statistics
                 stats.record_files_processed(1);
@@ -290,12 +390,12 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
         }
 
         FileSystemEvent::Modified(path) => {
-            let policy = media::ScanPolicy::for_path(&policies, &path).cloned();
+            let policy = ScanPolicy::for_path(&policies, &path).cloned();
             let Some(policy) = policy else {
                 return Ok(());
             };
             if is_srt_path(&path) {
-                update_subtitle_index(&path, true, app_state).await?;
+                update_subtitle_index(&index_path(&path), true, app_state).await?;
                 return Ok(());
             }
             info!("Media file modified: {}", path.display());
@@ -313,7 +413,8 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
             // A downloader or platform backend may report only Modify/CloseWrite,
             // without a preceding Create. Upsert missing paths so those event
             // shapes cannot leave a completed download absent from the database.
-            if let Some(existing_file) = database.get_file_by_path(&path).await? {
+            let key = index_path(&path);
+            if path.is_file() {
                 // Re-read the file, rather than copying its new size and mtime
                 // onto the old record. Committing a fresh fingerprint beside
                 // stale tags is the worst of both: the next scan compares that
@@ -321,23 +422,14 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
                 // looks again — so re-tagged music and a re-encoded film kept
                 // their old artist, duration and codec for good. Keeping the
                 // identifier makes this an update of the existing row.
-                index_media_file_path(database, &path, existing_file.id).await?;
-
-                // Record atomic statistics
+                index_media_file_path(database, scanner, &path, key.clone(), None).await?;
+                refresh_linked_entries(&path, &key, scanner, app_state).await?;
                 stats.record_files_processed(1);
-
-                info!("Updated media file in database: {}", path.display());
-
-                // Increment update ID to notify DLNA clients
                 increment_content_update_id(app_state).await;
-            } else if path.is_file() {
-                index_media_file_path(database, &path, None).await?;
-                stats.record_files_processed(1);
-                info!(
-                    "Indexed media file first observed through a modification event: {}",
-                    path.display()
-                );
-                increment_content_update_id(app_state).await;
+            } else if path.is_symlink()
+                && matches!(fs::metadata(&path).await, Err(error) if error.kind() == ErrorKind::NotFound)
+            {
+                remove_indexed_path(&key, None, app_state, scanner).await?;
             } else {
                 debug!(
                     "Modified media path disappeared before it could be indexed: {}",
@@ -348,20 +440,22 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
 
         FileSystemEvent::Deleted { path, is_directory } => {
             if is_srt_path(&path) {
-                update_subtitle_index(&path, false, app_state).await?;
+                update_subtitle_index(&index_path(&path), false, app_state).await?;
                 return Ok(());
             }
             info!("Path deleted: {}", path.display());
-            remove_indexed_path(&path, is_directory, app_state).await?;
+            remove_indexed_path(&index_path(&path), is_directory, app_state, scanner).await?;
         }
 
         FileSystemEvent::Renamed { from, to } => {
+            let from_key = index_path(&from);
+            let to_key = index_path(&to);
             if is_srt_path(&from) || is_srt_path(&to) {
                 if is_srt_path(&from) {
-                    update_subtitle_index(&from, false, app_state).await?;
+                    update_subtitle_index(&from_key, false, app_state).await?;
                 }
                 if is_srt_path(&to) {
-                    update_subtitle_index(&to, true, app_state).await?;
+                    update_subtitle_index(&to_key, true, app_state).await?;
                 }
                 return Ok(());
             }
@@ -370,16 +464,17 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
             // File managers can report moving a folder to Trash as a paired
             // rename. Its destination is outside the library, so the old subtree
             // must be retired just like a deletion, including derived playlists.
-            if media::ScanPolicy::for_path(&policies, &from).is_some()
-                && media::ScanPolicy::for_path(&policies, &to).is_none()
+            if ScanPolicy::for_path(&policies, &from).is_some()
+                && ScanPolicy::for_path(&policies, &to).is_none()
             {
-                remove_indexed_path(&from, None, app_state).await?;
+                remove_indexed_path(&from_key, None, app_state, scanner).await?;
                 return Ok(());
             }
+            scanner.forget_links_under(&from_key).await;
 
             // Check if the destination is a directory or file
             if to.is_dir() {
-                let Some(policy) = media::ScanPolicy::for_path(&policies, &to).cloned() else {
+                let Some(policy) = ScanPolicy::for_path(&policies, &to).cloned() else {
                     return Ok(());
                 };
                 if !policy.recursive || to == policy.root {
@@ -389,9 +484,7 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
                 info!("Directory renamed: {} -> {}", from.display(), to.display());
 
                 // Use efficient path prefix query to find files in the old directory path
-                let path_normalizer = create_platform_path_normalizer();
-                let canonical_from_prefix = path_normalizer.to_canonical(&from)?;
-                let canonical_to_prefix = path_normalizer.to_canonical(&to)?;
+                let canonical_from_prefix = from_key.to_string_lossy();
                 let mut after = None;
                 let mut moved = 0;
                 loop {
@@ -418,26 +511,15 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
                     let moves: Vec<(i64, PathBuf)> = files
                         .iter()
                         .filter_map(|file| {
-                            // Both sides canonical: the stored path is, and
-                            // the event's is not — /var against /private/var
-                            // would strip nothing at all.
-                            Some((
-                                file.id,
-                                repoint(
-                                    &file.path,
-                                    Path::new(&canonical_from_prefix),
-                                    Path::new(&canonical_to_prefix),
-                                )?,
-                            ))
+                            Some((file.id, repoint(&file.path, &from_key, &to_key)?))
                         })
                         .collect();
                     moved += database.relocate_media_files(&moves).await?;
                 }
-                if moved > 0 {
+                if moved > 0 || to.is_symlink() {
                     info!("Moved {moved} indexed files with the renamed directory");
 
                     // Scan the new directory location using bulk operations
-                    let scanner = media::MediaScanner::with_database(database.clone());
                     match scanner
                         .scan_directory_recursive_with_policy(&policy.for_subtree(&to))
                         .await
@@ -465,9 +547,9 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
                 // a create because the staging source is intentionally unindexed.
                 info!("File renamed: {} -> {}", from.display(), to.display());
 
-                let from_playlist = media::ScanPolicy::for_path(&policies, &from)
+                let from_playlist = ScanPolicy::for_path(&policies, &from)
                     .is_some_and(|policy| policy.allows_playlist(&from));
-                let to_playlist = media::ScanPolicy::for_path(&policies, &to)
+                let to_playlist = ScanPolicy::for_path(&policies, &to)
                     .is_some_and(|policy| policy.allows_playlist(&to));
                 if from_playlist || to_playlist {
                     if from_playlist {
@@ -480,9 +562,9 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
                     return Ok(());
                 }
 
-                let from_media = media::ScanPolicy::for_path(&policies, &from)
+                let from_media = ScanPolicy::for_path(&policies, &from)
                     .is_some_and(|policy| policy.allows_media(&from));
-                let to_media = media::ScanPolicy::for_path(&policies, &to)
+                let to_media = ScanPolicy::for_path(&policies, &to)
                     .is_some_and(|policy| policy.allows_media(&to));
                 let rename_kind = match (from_media, to_media) {
                     (false, false) => MediaRenameKind::Ignore,
@@ -499,7 +581,9 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
                         );
                     }
                     MediaRenameKind::Create => {
-                        index_media_file_path(database, &to, None).await?;
+                        scanner.forget_links_under(&to_key).await;
+                        index_media_file_path(database, scanner, &to, to_key.clone(), None).await?;
+                        refresh_linked_entries(&to, &to_key, scanner, app_state).await?;
                         stats.record_files_processed(1);
                         info!(
                             "Indexed completed media file after download rename: {}",
@@ -509,7 +593,7 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
                     }
                     MediaRenameKind::Remove => {
                         let removed = database
-                            .bulk_remove_media_files(std::slice::from_ref(&from))
+                            .bulk_remove_media_files(from_ref(&from_key))
                             .await?;
                         if removed > 0 {
                             stats.record_files_processed(removed as u64);
@@ -530,8 +614,9 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
                         // file manager used to cost an album's playlist
                         // membership and everything a scraper had found.
                         let keep = database
-                            .get_file_by_path(&from)
+                            .get_file_by_path(&from_key)
                             .await?
+                            .filter(|file| file.path == from_key)
                             .and_then(|existing| existing.id);
                         if keep.is_none() {
                             debug!(
@@ -539,7 +624,9 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
                                 from.display()
                             );
                         }
-                        index_media_file_path(database, &to, keep).await?;
+                        scanner.forget_links_under(&to_key).await;
+                        index_media_file_path(database, scanner, &to, to_key.clone(), keep).await?;
+                        refresh_linked_entries(&to, &to_key, scanner, app_state).await?;
                         stats.record_files_processed(1);
                         info!("Renamed media file: {} -> {}", from.display(), to.display());
                         increment_content_update_id(app_state).await;
@@ -554,6 +641,7 @@ pub(in crate::lifecycle) async fn handle_file_system_event<D: DatabaseManager + 
 
 #[cfg(test)]
 mod tests {
+    use super::handle_file_system_event as dispatch_file_system_event;
     use super::*;
     use crate::config::{AppConfig, MonitoredDirectoryConfig, ValidationMode};
     use crate::database::sqlite::SqliteDatabase;
@@ -638,7 +726,19 @@ mod tests {
         }
     }
 
+    async fn handle_file_system_event(
+        event: FileSystemEvent,
+        state: &AppState<SqliteDatabase>,
+    ) -> anyhow::Result<()> {
+        let scanner = MediaScanner::with_database(state.database.clone());
+        dispatch_file_system_event(event, state, &scanner).await
+    }
+
     async fn browse_video(state: &AppState<SqliteDatabase>) -> String {
+        browse_video_object(state, "video").await
+    }
+
+    async fn browse_video_object(state: &AppState<SqliteDatabase>, object_id: &str) -> String {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             "soapaction",
@@ -653,12 +753,13 @@ mod tests {
         let response = crate::web::soap::content_directory_control(
             axum::extract::State(state.clone()),
             headers,
-            "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>\
+            format!(
+                "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>\
              <u:Browse xmlns:u=\"urn:schemas-upnp-org:service:ContentDirectory:1\">\
-             <ObjectID>video</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag>\
+             <ObjectID>{object_id}</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag>\
              <Filter>*</Filter><StartingIndex>0</StartingIndex><RequestedCount>0</RequestedCount>\
              <SortCriteria></SortCriteria></u:Browse></s:Body></s:Envelope>"
-                .to_owned(),
+            ),
         )
         .await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
@@ -701,7 +802,8 @@ mod tests {
             assert!(!state.browse_cache.lock().await.is_empty());
             std::fs::remove_file(&deleted).expect("delete file while server is offline");
 
-            super::super::scanning::initialize_media_library(&state)
+            let scanner = MediaScanner::with_database(state.database.clone());
+            initialize_media_library(&state, &scanner)
                 .await
                 .expect("startup scan");
 
@@ -719,6 +821,226 @@ mod tests {
             assert!(after.contains("<TotalMatches>1</TotalMatches>"));
             assert!(after.contains("<UpdateID>2</UpdateID>"));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_target_modification_refreshes_both_link_paths() {
+        use crate::web::streaming::serve_media;
+        use axum::{
+            body::to_bytes,
+            extract::{ConnectInfo, Path as AxumPath, State},
+            http::{HeaderMap, Method},
+        };
+        use std::collections::HashSet;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("library");
+        let originals = root.join("originals");
+        let external = temp.path().canonicalize().unwrap().join("external");
+        std::fs::create_dir_all(&originals).unwrap();
+        std::fs::create_dir(&external).unwrap();
+        let original = originals.join("movie.mp4");
+        let file_link = root.join("file-link.mp4");
+        let directory_link = root.join("directory-link/movie.mp4");
+        let external_link = root.join("external/outside.mp4");
+        std::fs::write(&original, b"before").unwrap();
+        std::fs::write(external.join("outside.mp4"), b"outside").unwrap();
+        symlink("originals/movie.mp4", &file_link).unwrap();
+        symlink("originals", root.join("directory-link")).unwrap();
+        symlink(&external, root.join("external")).unwrap();
+        symlink("..", originals.join("cycle")).unwrap();
+        symlink("missing.mp4", root.join("dangling.mp4")).unwrap();
+
+        let state = state_watching(&root).await;
+        let scanner = MediaScanner::with_database(state.database.clone());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            scanner.scan_directory_recursive(&root),
+        )
+        .await
+        .expect("the scan terminated")
+        .unwrap();
+        assert!(result.complete, "{result:?}");
+        assert_eq!(result.new, 4);
+        assert!(result
+            .errors
+            .iter()
+            .any(|error| error.path == originals.join("cycle")));
+        assert!(!browse_video_object(&state, "video/originals")
+            .await
+            .contains("cycle"));
+        assert!(browse_video_object(&state, "video/directory-link")
+            .await
+            .contains("movie"));
+        assert!(browse_video_object(&state, "video/external")
+            .await
+            .contains("outside"));
+        assert!(browse_video(&state).await.contains("file-link"));
+
+        let mut ids = Vec::new();
+        for path in [&original, &file_link, &directory_link] {
+            let file = state
+                .database
+                .get_file_by_path(path)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(file.path, *path);
+            assert_eq!(file.size, 6);
+            ids.push(file.id.unwrap());
+        }
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 3);
+
+        let updated = b"updated contents";
+        std::fs::write(&original, updated).unwrap();
+        dispatch_file_system_event(
+            FileSystemEvent::Modified(original.clone()),
+            &state,
+            &scanner,
+        )
+        .await
+        .unwrap();
+        for (path, id) in [&original, &file_link, &directory_link]
+            .into_iter()
+            .zip(&ids)
+        {
+            let file = state
+                .database
+                .get_file_by_path(path)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(file.id, Some(*id));
+            assert_eq!(file.size, updated.len() as u64);
+        }
+        let response = serve_media(
+            State(state.clone()),
+            ConnectInfo("127.0.0.1:12345".parse().unwrap()),
+            AxumPath(ids[1].to_string()),
+            Method::GET,
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            to_bytes(response.into_body(), 64).await.unwrap().as_ref(),
+            updated
+        );
+
+        std::fs::write(root.join("links.m3u"), b"file-link.mp4\n").unwrap();
+        let playlists = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            state.database.scan_and_import_playlists_recursive(&root),
+        )
+        .await
+        .expect("the playlist scan terminated")
+        .unwrap();
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(
+            state
+                .database
+                .get_playlist_tracks(playlists[0])
+                .await
+                .unwrap()[0]
+                .id,
+            Some(ids[1])
+        );
+
+        std::fs::remove_file(&file_link).unwrap();
+        scanner.scan_directory_recursive(&root).await.unwrap();
+        assert!(state
+            .database
+            .get_file_by_id(ids[1])
+            .await
+            .unwrap()
+            .is_none());
+        assert!(state
+            .database
+            .get_file_by_id(ids[0])
+            .await
+            .unwrap()
+            .is_some());
+        assert!(state
+            .database
+            .get_file_by_id(ids[2])
+            .await
+            .unwrap()
+            .is_some());
+        assert!(state
+            .database
+            .get_file_by_path(&external_link)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retargeting_a_directory_link_moves_its_refresh_to_the_new_target() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(first.join("same.mp4"), b"old").unwrap();
+        std::fs::write(first.join("old.mp4"), b"gone").unwrap();
+        std::fs::write(second.join("same.mp4"), b"new").unwrap();
+        let link = root.join("link");
+        symlink(&first, &link).unwrap();
+        let state = state_watching(&root).await;
+        let scanner = MediaScanner::with_database(state.database.clone());
+        scanner.scan_directory_recursive(&root).await.unwrap();
+        let linked_file = link.join("same.mp4");
+        let id = state
+            .database
+            .get_file_by_path(&linked_file)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+
+        let replacement = root.join("replacement");
+        symlink(&second, &replacement).unwrap();
+        std::fs::rename(&replacement, &link).unwrap();
+        dispatch_file_system_event(
+            FileSystemEvent::Renamed {
+                from: replacement,
+                to: link.clone(),
+            },
+            &state,
+            &scanner,
+        )
+        .await
+        .unwrap();
+        assert!(!scanner
+            .paths_linked_to(&first.join("same.mp4"))
+            .await
+            .contains(&linked_file));
+        assert!(state
+            .database
+            .get_file_by_path(&link.join("old.mp4"))
+            .await
+            .unwrap()
+            .is_none());
+
+        let target = second.join("same.mp4");
+        std::fs::write(&target, b"updated").unwrap();
+        dispatch_file_system_event(FileSystemEvent::Modified(target), &state, &scanner)
+            .await
+            .unwrap();
+        let updated = state
+            .database
+            .get_file_by_path(&linked_file)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.id, id);
+        assert_eq!(updated.size, 7);
     }
 
     #[tokio::test(start_paused = true)]
@@ -755,9 +1077,10 @@ mod tests {
         std::fs::remove_file(&deleted).expect("delete file");
         let watcher = Arc::new(CrossPlatformWatcher::new());
         let cancellation = CancellationToken::new();
-        let handle = super::super::monitoring::start_file_monitoring(
+        let handle = start_file_monitoring(
             watcher.clone(),
             state.clone(),
+            Arc::new(MediaScanner::with_database(state.database.clone())),
             cancellation.clone(),
         )
         .await
@@ -849,9 +1172,10 @@ mod tests {
         let watcher = Arc::new(CrossPlatformWatcher::new());
         watcher.mark_roots_dirty([root.clone()]);
         let cancellation = CancellationToken::new();
-        let handle = super::super::monitoring::start_file_monitoring(
+        let handle = start_file_monitoring(
             watcher.clone(),
             state.clone(),
+            Arc::new(MediaScanner::with_database(state.database.clone())),
             cancellation.clone(),
         )
         .await

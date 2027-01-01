@@ -1,22 +1,7 @@
 use super::*;
 use crate::config::MonitoredDirectoryConfig;
+use crate::platform::filesystem::media_path_under_root;
 use crate::web::object_id::FolderPath;
-
-/// The folder on disk that the path of a folder id names (the part after
-/// `video/`, `image/` or `audio/folders/`), or `None` if no listing could have
-/// minted that id. A leading `d<n>` picks library `n`; see `web::object_id`.
-pub(super) fn folder_on_disk<D: DatabaseManager + 'static>(
-    state: &AppState<D>,
-    libraries: &[crate::config::MonitoredDirectoryConfig],
-    path: &str,
-) -> Option<PathBuf> {
-    let folder = FolderPath::parse(path, libraries.len())?;
-    let root = match folder.library.and_then(|index| libraries.get(index)) {
-        Some(library) => PathBuf::from(&library.path),
-        None => state.current_config().get_primary_media_dir(),
-    };
-    Some(folder.under(root))
-}
 
 /// Return the virtual folders for the available libraries, in configuration order.
 pub(super) fn visible_libraries<'a>(
@@ -38,6 +23,9 @@ pub(super) fn visible_libraries<'a>(
 
 /// Resolve an available folder as its path in the media index.
 ///
+/// The folder ID suffix may start with a configured library marker. The index
+/// key keeps any symbolic link below that library root.
+///
 /// Configured/removable roots are hidden while unavailable; the watcher
 /// recovery loop rescans and republishes them when they return.
 pub(super) fn indexed_folder<D: DatabaseManager + 'static>(
@@ -46,27 +34,25 @@ pub(super) fn indexed_folder<D: DatabaseManager + 'static>(
     unavailable: &std::collections::HashSet<PathBuf>,
     path: &str,
 ) -> Option<String> {
-    let path = folder_on_disk(state, libraries, path)?;
+    let folder = FolderPath::parse(path, libraries.len())?;
+    let root = match folder.library.and_then(|index| libraries.get(index)) {
+        Some(library) => PathBuf::from(&library.path),
+        None => state.current_config().get_primary_media_dir(),
+    };
+    let path = folder.under(root.clone());
     if !path.is_dir() || unavailable.iter().any(|root| path.starts_with(root)) {
         return None;
     }
-    let canonical = match state.filesystem_manager.get_canonical_path(&path) {
-        Ok(canonical) => PathBuf::from(canonical),
-        Err(error) => {
-            warn!("Failed to get canonical path for browse request '{}': {}, using basic normalization", path.display(), error);
-            state.web_metrics.record_error();
-            state.filesystem_manager.normalize_path(&path)
-        }
-    };
-    Some(canonical.to_string_lossy().into_owned())
+    Some(
+        media_path_under_root(&root, &folder.relative)
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// What a folder id's path calls the folder: its decoded name, or for a bare
 /// `d<n>` the library's own folder name, as the listing of libraries shows it.
-pub(super) fn folder_title(
-    libraries: &[crate::config::MonitoredDirectoryConfig],
-    path: &str,
-) -> Option<String> {
+pub(super) fn folder_title(libraries: &[MonitoredDirectoryConfig], path: &str) -> Option<String> {
     let folder = FolderPath::parse(path, libraries.len())?;
     folder.name().or_else(|| {
         let library = libraries.get(folder.library?)?;

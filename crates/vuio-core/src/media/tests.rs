@@ -423,7 +423,7 @@ async fn test_recursive_scan_optimization() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn direct_scan_resolves_only_symlinked_media_entries() {
+async fn direct_scan_indexes_media_under_the_visible_link_path() {
     use std::os::unix::fs::symlink;
 
     let temp = tempdir().unwrap();
@@ -448,15 +448,15 @@ async fn direct_scan_resolves_only_symlinked_media_entries() {
     let result = scanner.scan_directory(&media_root).await.unwrap();
     assert_eq!(result.new, 1);
 
-    // Indexed under the link's target, but named for the link the user sees.
-    let resolved = target.canonicalize().unwrap();
+    let indexed = media_root.canonicalize().unwrap().join("visible-name.mp4");
     let stored = database
-        .get_file_by_path(&resolved)
+        .get_file_by_path(&indexed)
         .await
         .unwrap()
-        .expect("the symlinked entry must be indexed under its resolved target");
+        .expect("the link must be indexed at its library path");
     assert_eq!(stored.filename, "visible-name.mp4");
-    assert_eq!(stored.path, resolved);
+    assert_eq!(stored.path, indexed);
+    assert!(database.get_file_by_path(&target).await.unwrap().is_none());
 }
 #[test]
 fn case_policy_compares_path_components_without_changing_boundaries() {

@@ -1,10 +1,21 @@
 use super::policy::TraversalReport;
 use super::*;
+use crate::platform::filesystem::{directory_link_loops, media_index_key};
+use anyhow::ensure;
+#[cfg(unix)]
+use libc::ELOOP;
+use std::io::ErrorKind;
+use tokio::{
+    fs,
+    sync::{mpsc, Mutex},
+};
+use tokio_stream::wrappers::ReceiverStream;
 
 /// Media scanner that uses the file system manager and database for efficient scanning.
 pub struct MediaScanner<D: DatabaseManager = ActiveDatabase> {
     filesystem_manager: Box<dyn FileSystemManager>,
     database_manager: Arc<D>,
+    links_by_target: Mutex<HashMap<PathBuf, HashSet<PathBuf>>>,
 }
 
 /// How many paths the walker may run ahead of the classifier.
@@ -155,6 +166,62 @@ impl IndexedFile {
 }
 
 impl<D: DatabaseManager> MediaScanner<D> {
+    /// Replace the link associations covered by a filesystem observation.
+    async fn reconcile_links(
+        &self,
+        replace: impl Fn(&Path) -> bool,
+        discovered: Vec<(PathBuf, PathBuf)>,
+    ) {
+        let mut links = self.links_by_target.lock().await;
+        links.retain(|_, paths| {
+            paths.retain(|path| !replace(path));
+            !paths.is_empty()
+        });
+        for (target, path) in discovered {
+            links.entry(target).or_default().insert(path);
+        }
+    }
+
+    /// Remove association entries for a deleted visible file or subtree.
+    pub(crate) async fn forget_links_under(&self, path: &Path) {
+        self.reconcile_links(|candidate| candidate.starts_with(path), Vec::new())
+            .await;
+    }
+
+    /// Update the association for a visible file link handled by the watcher.
+    pub(crate) async fn record_file_link(&self, path: &Path) {
+        let target = fs::canonicalize(path).await.ok();
+        if let Some(target) = &target {
+            if self
+                .links_by_target
+                .lock()
+                .await
+                .get(target)
+                .is_some_and(|paths| paths.contains(path))
+            {
+                return;
+            }
+        }
+        self.reconcile_links(
+            |candidate| candidate == path,
+            target
+                .into_iter()
+                .map(|target| (target, path.to_path_buf()))
+                .collect(),
+        )
+        .await;
+    }
+
+    /// Return the indexed link paths associated with the resolved target.
+    pub(crate) async fn paths_linked_to(&self, target: &Path) -> HashSet<PathBuf> {
+        self.links_by_target
+            .lock()
+            .await
+            .get(target)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Read a window of changed files, several at a time, and sort them into
     /// inserts and updates.
     ///
@@ -163,7 +230,7 @@ impl<D: DatabaseManager> MediaScanner<D> {
     /// was in flight, and a scan used a single core however many the machine had.
     async fn read_window(
         &self,
-        paths: &mut Vec<PathBuf>,
+        paths: &mut Vec<(PathBuf, bool)>,
         indexed: &IndexedTree<'_>,
         files_to_insert: &mut Vec<MediaFile>,
         files_to_update: &mut Vec<MediaFile>,
@@ -171,10 +238,14 @@ impl<D: DatabaseManager> MediaScanner<D> {
         concurrency: usize,
     ) -> Result<()> {
         let mut built = futures_util::stream::iter(paths.drain(..))
-            .map(|path| async move { (path.clone(), self.create_media_file_from_path(&path).await) })
+            .map(|(path, linked)| async move {
+                let indexed_path = PathBuf::from(media_index_key(&path));
+                let outcome = self.read_indexed_media(&path, indexed_path).await;
+                (path, linked, outcome)
+            })
             .buffer_unordered(concurrency);
 
-        while let Some((path, outcome)) = built.next().await {
+        while let Some((path, linked, outcome)) = built.next().await {
             let current_file = match outcome {
                 Ok(file) => file,
                 Err(e) => {
@@ -190,7 +261,7 @@ impl<D: DatabaseManager> MediaScanner<D> {
 
             match indexed.get(&path) {
                 Some(existing) => {
-                    if self.fingerprint_needs_update(existing, &current_file) {
+                    if linked || self.fingerprint_needs_update(existing, &current_file) {
                         let mut updated = current_file;
                         updated.id = Some(existing.id);
                         updated.created_at = existing.created_at();
@@ -237,10 +308,7 @@ impl<D: DatabaseManager> MediaScanner<D> {
 
     /// Create a new media scanner with database manager
     pub fn with_database(database_manager: Arc<D>) -> Self {
-        Self {
-            filesystem_manager: create_platform_filesystem_manager(),
-            database_manager,
-        }
+        Self::with_filesystem_manager(create_platform_filesystem_manager(), database_manager)
     }
 
 
@@ -252,6 +320,7 @@ impl<D: DatabaseManager> MediaScanner<D> {
         Self {
             filesystem_manager,
             database_manager,
+            links_by_target: Default::default(),
         }
     }
 
@@ -262,33 +331,43 @@ impl<D: DatabaseManager> MediaScanner<D> {
     }
 
     pub async fn scan_directory_with_policy(&self, policy: &ScanPolicy) -> Result<ScanResult> {
-        let directory = &policy.root;
-        let canonical_dir = match self.filesystem_manager.get_canonical_path(directory) {
-            Ok(canonical) => PathBuf::from(canonical),
-            Err(error) => {
-                warn!("Failed to canonicalize {}: {error}", directory.display());
-                self.filesystem_manager.normalize_path(directory)
-            }
-        };
+        let effective_policy = policy.clone().indexed();
+        let canonical_dir = effective_policy.root.clone();
         self.filesystem_manager.validate_path(&canonical_dir)?;
-        let mut effective_policy = policy.clone();
-        effective_policy.root = canonical_dir.clone();
-        let mut entries = tokio::fs::read_dir(&canonical_dir).await?;
+        let mut entries = fs::read_dir(&canonical_dir).await?;
         let existing_files = self
             .database_manager
             .get_files_in_directory(&canonical_dir)
             .await?;
         let mut current_files = Vec::new();
+        let mut links = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
-            if effective_policy.allows_media(&path) && tokio::fs::metadata(&path).await?.is_file() {
-                current_files.push(self.create_media_file_from_path(&path).await?);
+            if !effective_policy.allows_media(&path) {
+                continue;
+            }
+            let linked = entry.file_type().await?.is_symlink();
+            match fs::metadata(&path).await {
+                Ok(metadata) if metadata.is_file() => {
+                    let key = PathBuf::from(media_index_key(&path));
+                    if linked {
+                        links.push((fs::canonicalize(&path).await?, key.clone()));
+                    }
+                    current_files.push((self.read_indexed_media(&path, key).await?, linked));
+                }
+                Ok(_) => {}
+                Err(error) if linked && error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
         // A successful directory read is authoritative even when the last media
         // file was deleted. Read errors above leave the existing index intact.
-        self.perform_incremental_update(&canonical_dir, existing_files, current_files)
-            .await
+        let result = self
+            .perform_incremental_update(&canonical_dir, existing_files, current_files)
+            .await?;
+        self.reconcile_links(|path| path.parent() == Some(&canonical_dir), links)
+            .await;
+        Ok(result)
     }
 
     /// Perform an incremental update by comparing database state with file system state
@@ -297,7 +376,7 @@ impl<D: DatabaseManager> MediaScanner<D> {
         &self,
         _directory: &Path,
         existing_files: Vec<MediaFile>,
-        current_files: Vec<MediaFile>,
+        current_files: Vec<(MediaFile, bool)>,
     ) -> Result<ScanResult> {
         let mut result = ScanResult::new();
 
@@ -305,9 +384,9 @@ impl<D: DatabaseManager> MediaScanner<D> {
             .into_iter()
             .map(|file| (file.path.clone(), file))
             .collect();
-        let current_normalized: std::collections::HashMap<PathBuf, MediaFile> = current_files
+        let current_normalized: HashMap<_, _> = current_files
             .into_iter()
-            .map(|file| (file.path.clone(), file))
+            .map(|(file, linked)| (file.path.clone(), (file, linked)))
             .collect();
 
         let current_paths: HashSet<PathBuf> = current_normalized.keys().cloned().collect();
@@ -318,13 +397,13 @@ impl<D: DatabaseManager> MediaScanner<D> {
         let mut files_to_remove = Vec::new();
 
         // Process current files - collect new ones and changed ones for bulk operations
-        for (normalized_current_path, current_file) in &current_normalized {
+        for (normalized_current_path, (current_file, linked)) in &current_normalized {
             let existing_file = existing_by_normalized.get(normalized_current_path);
 
             match existing_file {
                 Some(existing_file) => {
                     // File exists in database, check if it needs updating
-                    if self.file_needs_update(existing_file, current_file) {
+                    if *linked || self.file_needs_update(existing_file, current_file) {
                         tracing::debug!(
                             "File needs update: {} (modified: {:?} vs {:?}, size: {} vs {})",
                             existing_file.path.display(),
@@ -523,22 +602,10 @@ impl<D: DatabaseManager> MediaScanner<D> {
         &self,
         policy: &ScanPolicy,
     ) -> Result<ScanResult> {
-        use jwalk::WalkDir;
+        use jwalk::{Parallelism, WalkDirGeneric};
 
-        let directory = &policy.root;
-
-        // Use canonical path normalization for consistent database storage
-        let canonical_root = match self.filesystem_manager.get_canonical_path(directory) {
-            Ok(canonical) => PathBuf::from(canonical),
-            Err(e) => {
-                warn!(
-                    "Failed to get canonical path for {}: {}, using basic normalization",
-                    directory.display(),
-                    e
-                );
-                self.filesystem_manager.normalize_path(directory)
-            }
-        };
+        let traversal_policy = policy.clone().indexed();
+        let canonical_root = traversal_policy.root.clone();
 
         info!(
             "Starting parallel directory scan of: {}",
@@ -582,9 +649,9 @@ impl<D: DatabaseManager> MediaScanner<D> {
         // directory at a time costs no measurable time, because every path it
         // yields is then `stat`ed, and that stage is already concurrent.
         let root_clone = canonical_root.clone();
-        let mut traversal_policy = policy.clone();
-        traversal_policy.root = canonical_root.clone();
-        let (path_sender, path_receiver) = tokio::sync::mpsc::channel::<PathBuf>(WALK_QUEUE);
+        let scope = canonical_root.clone();
+        let library_root = traversal_policy.library_root().to_path_buf();
+        let (path_sender, path_receiver) = mpsc::channel(WALK_QUEUE);
 
         let traversal_task = tokio::task::spawn_blocking(move || {
             let mut report = TraversalReport {
@@ -592,14 +659,56 @@ impl<D: DatabaseManager> MediaScanner<D> {
                 errors: Vec::new(),
                 root_complete: true,
             };
-            for entry in WalkDir::new(&root_clone)
+            // A subtree walk starts at its library so links back to a
+            // library ancestor are recognized as cycles.
+            for entry in WalkDirGeneric::<(bool, (bool, bool))>::new(&library_root)
                 .skip_hidden(false)
-                .parallelism(jwalk::Parallelism::Serial)
+                .follow_links(true)
+                .parallelism(Parallelism::Serial)
+                .process_read_dir(move |_, _, parent_linked, entries| {
+                    entries.retain_mut(|entry| {
+                        let Ok(entry) = entry else {
+                            return true;
+                        };
+                        let path = entry.path();
+                        #[cfg(windows)]
+                        let indexed_path = PathBuf::from(media_index_key(&path));
+                        #[cfg(not(windows))]
+                        let indexed_path = &path;
+                        if !indexed_path.starts_with(&scope) && !scope.starts_with(indexed_path) {
+                            return false;
+                        }
+                        let linked = entry.path_is_symlink();
+                        // jwalk compares the raw target spelling to its ancestors.
+                        let cycle = linked
+                            && entry.file_type().is_dir()
+                            && directory_link_loops(&path, entry.depth());
+                        entry.client_state = (*parent_linked || linked, cycle);
+                        if cycle {
+                            entry.read_children = None;
+                        } else if let Some(children) = &mut entry.read_children {
+                            children.client_read_state = Some(*parent_linked || linked);
+                        }
+                        true
+                    });
+                })
             {
                 match entry {
+                    Ok(entry) if entry.client_state.1 => {
+                        report.errors.push(ScanError {
+                            path: entry.path(),
+                            error: "directory link points to an ancestor".to_owned(),
+                        });
+                    }
                     Ok(entry) if entry.file_type().is_file() => {
                         let path = entry.path();
-                        if traversal_policy.allows_media(&path) && path_sender.blocking_send(path).is_err() {
+                        #[cfg(windows)]
+                        let path = PathBuf::from(media_index_key(&path));
+                        if traversal_policy.allows_media(&path)
+                            && path_sender
+                                .blocking_send((path, entry.client_state.0))
+                                .is_err()
+                        {
                             // The consumer is gone, so the scan is over.
                             break;
                         }
@@ -610,10 +719,24 @@ impl<D: DatabaseManager> MediaScanner<D> {
                             .path()
                             .map(Path::to_path_buf)
                             .unwrap_or_else(|| root_clone.clone());
-                        if failed_path == root_clone {
-                            report.root_complete = false;
+                        #[cfg(windows)]
+                        let failed_path = PathBuf::from(media_index_key(&failed_path));
+                        if !failed_path.starts_with(&root_clone)
+                            && !root_clone.starts_with(&failed_path)
+                        {
+                            continue;
                         }
-                        report.uncertain_prefixes.push(failed_path.clone());
+                        let unresolved_link = error.io_error().is_some_and(|error| {
+                            #[cfg(unix)]
+                            if error.raw_os_error() == Some(ELOOP) {
+                                return true;
+                            }
+                            error.kind() == ErrorKind::NotFound && failed_path.is_symlink()
+                        });
+                        if error.loop_ancestor().is_none() && !unresolved_link {
+                            report.root_complete &= !root_clone.starts_with(&failed_path);
+                            report.uncertain_prefixes.push(failed_path.clone());
+                        }
                         report.errors.push(ScanError {
                             path: failed_path,
                             error: error.to_string(),
@@ -634,8 +757,8 @@ impl<D: DatabaseManager> MediaScanner<D> {
 
         // Classify each path with a single `stat`, several at a time.
         //
-        // Building a `MediaFile` canonicalizes the path, probes for a subtitle
-        // sidecar and, for audio, parses the entire container with symphonia. Ask
+        // Building a `MediaFile` probes for a subtitle sidecar and, for audio,
+        // parses the entire container with symphonia. Ask
         // the cheap question first, or a library that has not changed is fully
         // re-read on every scan — and there is one every five minutes.
         //
@@ -644,26 +767,33 @@ impl<D: DatabaseManager> MediaScanner<D> {
         let concurrency = std::thread::available_parallelism()
             .map(|value| value.get())
             .unwrap_or(4);
-        let mut pending_reads: Vec<PathBuf> = Vec::with_capacity(READ_WINDOW);
+        let mut pending_reads = Vec::with_capacity(READ_WINDOW);
+        let mut links = Vec::new();
         {
-            let mut classified = tokio_stream::wrappers::ReceiverStream::new(path_receiver)
-                .map(|path| async move {
-                    let metadata = tokio::fs::metadata(&path).await.ok();
-                    (path, metadata)
+            let mut classified = ReceiverStream::new(path_receiver)
+                .map(|(path, linked)| async move {
+                    let metadata = fs::metadata(&path).await.ok();
+                    let target = if linked && metadata.is_some() {
+                        fs::canonicalize(&path).await.ok()
+                    } else {
+                        None
+                    };
+                    (path, linked, target, metadata)
                 })
                 .buffer_unordered(concurrency);
 
-            while let Some((path, metadata)) = classified.next().await {
+            while let Some((path, linked, target, metadata)) = classified.next().await {
                 processed += 1;
+                if let Some(target) = target {
+                    links.push((target, path.clone()));
+                }
 
-                // jwalk descendants inherit the already-canonical root. It does
-                // not follow file symlinks, so no syscall is needed here.
                 let unchanged = match (indexed.get_mut(&path), metadata) {
                     (Some(existing), Some(metadata)) => {
                         // Marking the record is what replaces a second set of every
                         // path on disk: whatever is left unmarked is what is gone.
                         existing.seen = true;
-                        !Self::stat_needs_update(existing, &metadata)
+                        !linked && !Self::stat_needs_update(existing, &metadata)
                     }
                     (Some(existing), None) => {
                         existing.seen = true;
@@ -678,7 +808,7 @@ impl<D: DatabaseManager> MediaScanner<D> {
                 if unchanged {
                     result.unchanged += 1;
                 } else {
-                    pending_reads.push(path);
+                    pending_reads.push((path, linked));
                     if pending_reads.len() >= READ_WINDOW {
                         self.read_window(
                             &mut pending_reads,
@@ -756,6 +886,18 @@ impl<D: DatabaseManager> MediaScanner<D> {
         }
 
         result.total_scanned = total_files;
+        self.reconcile_links(
+            |path| {
+                traversal.root_complete
+                    && path.starts_with(&canonical_root)
+                    && !traversal
+                        .uncertain_prefixes
+                        .iter()
+                        .any(|prefix| path.starts_with(prefix))
+            },
+            links,
+        )
+        .await;
 
         info!(
             "Scan completed: {} new, {} updated, {} removed, {} unchanged, {} files read",
@@ -785,7 +927,22 @@ impl<D: DatabaseManager> MediaScanner<D> {
     /// subtitle flag — which a later scan then takes for up to date, because
     /// the fingerprint it committed says the file has already been read.
     pub async fn create_media_file_from_path(&self, path: &Path) -> Result<MediaFile> {
-        let metadata = tokio::fs::metadata(path).await?;
+        let storage_path = self
+            .filesystem_manager
+            .get_canonical_path(path)
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| path.to_path_buf());
+        self.read_indexed_media(path, storage_path).await
+    }
+
+    /// Read a media entry with its visible path as the storage key.
+    pub(crate) async fn read_indexed_media(
+        &self,
+        path: &Path,
+        storage_path: PathBuf,
+    ) -> Result<MediaFile> {
+        let metadata = fs::metadata(path).await?;
+        ensure!(metadata.is_file(), "{} is not a file", path.display());
         let filename = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -800,12 +957,6 @@ impl<D: DatabaseManager> MediaScanner<D> {
         }
         let size = metadata.len();
         let modified = metadata.modified().unwrap_or_else(|_| SystemTime::now());
-        let storage_path = self
-            .filesystem_manager
-            .get_canonical_path(path)
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| path.to_path_buf());
-
         let mut media_file = MediaFile {
             id: None,
             path: storage_path,
@@ -829,7 +980,7 @@ impl<D: DatabaseManager> MediaScanner<D> {
             // container will not parse — still counts as examined, or it would
             // be opened again on every scan for as long as it exists.
             tags_version: crate::platform::filesystem::TAGS_VERSION,
-            subtitle_available: tokio::fs::try_exists(path.with_extension("srt"))
+            subtitle_available: fs::try_exists(path.with_extension("srt"))
                 .await
                 .unwrap_or(false),
             created_at: SystemTime::now(),
@@ -848,7 +999,7 @@ impl<D: DatabaseManager> MediaScanner<D> {
         }
 
         if matches!(ext.to_lowercase().as_str(), "m3u" | "m3u8" | "pls") || media_file.mime_type == "audio/radio" {
-            if let Ok(content) = tokio::fs::read_to_string(path).await {
+            if let Ok(content) = fs::read_to_string(path).await {
                 for line in content.lines() {
                     let trimmed = line.trim();
                     if trimmed.starts_with("#EXTINF:") {

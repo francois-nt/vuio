@@ -690,12 +690,19 @@ pub(super) async fn run_advertisement_supervisor<D: DatabaseManager + 'static>(
 pub(super) async fn run_monitoring_supervisor<D: DatabaseManager + 'static>(
     watcher: Arc<CrossPlatformWatcher>,
     state: AppState<D>,
+    scanner: Arc<MediaScanner<D>>,
     global: CancellationToken,
 ) -> anyhow::Result<()> {
     let mut changes = state.live_config.subscribe();
     // Started unconditionally: it registers the watches and takes the receiver, and if
     // monitoring is off the registrations are released immediately below.
-    let consumer = match start_file_monitoring(watcher.clone(), state.clone(), global.clone()).await
+    let consumer = match start_file_monitoring(
+        watcher.clone(),
+        state.clone(),
+        scanner,
+        global.clone(),
+    )
+    .await
     {
         Ok(Some(handle)) => Some(handle),
         Ok(None) => None,
