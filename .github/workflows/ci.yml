@@ -267,18 +267,15 @@ jobs:
           done
       - name: Test custom UPnP device icons
         run: cargo test -p vuio-core --no-default-features --features custom-device-icon --test upnp_description_tests
-      # The transcode features are on by default, which makes their *absence*
-      # the path that rots unnoticed. Everything else here proves a feature
-      # builds; this proves the server still builds and behaves without one.
-      - name: Build with the decoders dropped
+      # Exercise the web interface build without the optional transcode codecs.
+      - name: Build and test the web interface without transcoding
         run: |
           cargo check -p vuio-core --no-default-features \
             --features casting,dashboard,diagnostics,mcp,mediainfo,metadata,web-ui
           cargo test -p vuio-core --lib --no-default-features \
             --features casting,dashboard,diagnostics,mcp,mediainfo,metadata,web-ui,unstable-internals
-      # The per-platform test jobs build the defaults, which leave out what only
-      # the web interface uses: the media info fetch and broadcast radio. Their
-      # suites run here, in the build that has them.
+      # The media info fetch and broadcast radio suites run in a build with the
+      # web interface enabled.
       - name: Test the web interface build
         run: |
           cargo test -p vuio-core --features web-ui \
@@ -406,7 +403,9 @@ jobs:
         if: matrix.mode == 'native-test'
         env:
           RUSTC_WRAPPER: ${{ runner.os != 'Windows' && 'sccache' || '' }}
-        run: cargo test --target ${{ matrix.target }}
+        run: >-
+          cargo test --target ${{ matrix.target }}
+          --features vuio-core/mcp,vuio-core/transcode-ac3,vuio-core/transcode-dts,vuio-core/transcode-aac
       - name: Test reusable SSDP binding on Windows
         if: matrix.mode == 'windows-socket-test'
         env:

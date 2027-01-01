@@ -74,32 +74,29 @@ a fixed toolchain.
 ### Features
 
 Features are additive: enabling one never removes an item or changes behaviour
-for code that did not ask for it. Everything ships **on by default** — the full
-server is the product — and the flags exist so a constrained deployment can opt
-out of what it will never use, and so a vendor auditing what ships in their
-firmware has less to read.
+for code that did not ask for it. Casting, the dashboard, diagnostics and
+metadata are enabled by default. Enable `mcp` to include the MCP server, and
+`transcode-ac3`, `transcode-dts` and `transcode-aac` for builds that need the
+corresponding codecs.
 
 | Feature | Gives up when off | Crates |
 | --- | --- | --- |
 | `casting` | Chromecast, AirPlay and DLNA renderer control | 44 |
 | `mediainfo` | titles, synopses, ratings and artwork from public APIs | 29 |
-| `transcode-ac3` / `-dts` / `-aac` | AC-3, E-AC-3 and DTS decoded for renderers that cannot play them, in a film as well as on its own | 4 |
+| `transcode-ac3` / `-dts` / `-aac` | AC-3, E-AC-3 and DTS decoding, and AAC encoding | 5 |
 | `diagnostics` | system and disk metrics on the status endpoints | 3 |
 | `web-ui` | the Svelte interface on the second listener | 1 |
 | `metadata` | tags and embedded cover art (files keep filename titles) | 0 |
 | `dashboard` | the built-in web UI | 0 |
 | `mcp` | the Model Context Protocol server | 0 |
 
-Counts are crates removed from the dependency graph for
-`aarch64-unknown-linux-musl`, measured with `cargo tree`. The default build
-resolves **248** crates and `--no-default-features` resolves **142**.
+Counts are changes to the dependency graph for `aarch64-unknown-linux-musl`,
+measured with `cargo tree -e normal,build`. The default build resolves **243**
+crates and `--no-default-features` resolves **162**.
 
 The zeroes are not mistakes. `dashboard` and `mcp` shed compiled code rather
 than dependencies. `metadata` shares symphonia with `casting`, so dropping it
-alone sheds nothing and dropping both sheds the pair. The three decoders are
-vendored under `crates/vendor` and their own dependencies — `thiserror`,
-`serde_json`, `bytemuck` — were already in the tree, so they cost four crates
-and about 6 MB of compiled decoder rather than a new dependency subtree.
+alone sheds nothing and dropping both sheds the pair.
 
 What is never gated, because it is what a media server *is*: SSDP discovery,
 mDNS/DNS-SD advertisement, UPnP ContentDirectory, HTTP range streaming, media

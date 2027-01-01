@@ -111,6 +111,7 @@ port = 8090                             # Must differ from server.port
 # allowed_networks = []
 
 # Model Context Protocol server, at POST /mcp on the main port.
+# Requires a build with the optional mcp Cargo feature enabled.
 # Lets an AI assistant such as Claude browse, search, build playlists and cast
 # to your devices. See the MCP section of the README to connect a client.
 [mcp]
@@ -143,6 +144,7 @@ port = 8090                             # Must differ from server.port
 # request_timeout_seconds = 15
 
 # Audio for TVs that cannot decode AC-3, Dolby Digital Plus or DTS.
+# Requires a build with the optional transcode codec features enabled.
 # Those codecs are licensed, and a set sold without the licence plays the
 # picture and nothing else. When this is on, such a film is offered twice — the
 # original and an already-decoded version — and the TV plays whichever it can.

@@ -22,11 +22,8 @@ name = "vuio_core"
 path = "src/lib.rs"
 
 [features]
-# The full server is the product: everything is on by default, and an
-# integrator who adds vuio-core gets a complete media server. The flags below
-# exist so a constrained deployment — a vehicle, a router, a fixed-image
-# appliance — can drop what it will never use, and so a vendor auditing what
-# ships in their firmware has less to read.
+# Casting, the dashboard, diagnostics and metadata are on by default.
+# Additional features, including MCP and transcoding, are enabled explicitly.
 #
 # Never gated, because they are what a media server *is*: SSDP discovery, UPnP
 # ContentDirectory, HTTP range streaming, media scanning and indexing, the
@@ -35,11 +32,7 @@ default = [
     "casting",
     "dashboard",
     "diagnostics",
-    "mcp",
     "metadata",
-    "transcode-ac3",
-    "transcode-dts",
-    "transcode-aac",
 ]
 
 # Cast to Chromecast, AirPlay and DLNA renderers.
@@ -124,11 +117,7 @@ mediainfo = ["dep:reqwest"]
 # Decode AC-3, E-AC-3 and DTS so a TV that cannot play them is offered a second,
 # already-decoded resource beside the original and produces sound.
 #
-# On by default for the reason at the top of this section: the person whose TV
-# plays a film silently is exactly the person who will never think to recompile,
-# so shipping this off would mean it helps almost nobody. The flags are here so a
-# deployment that knows its renderers — a vehicle, an appliance, a Chromecast-only
-# install — can drop ~6 MB of decoder it will never reach.
+# Opt in by enabling the codec features needed for the deployment.
 #
 # `transcode` is the plumbing with no decoder attached: the config section, the
 # second `<res>`, the WAV writer. Nothing selects it alone, but it is what makes
@@ -146,9 +135,7 @@ transcode = ["dep:oxideav-core"]
 transcode-ac3 = ["transcode", "dep:vuio-codec-ac3"]
 transcode-dts = ["transcode", "dep:oxideav-dts"]
 
-# The AAC-LC encoder, for `[transcode] audio_format = "aac"`. LPCM is the
-# default output and needs no encoder, so this is separable — but it is also
-# what the HLS audio path will re-encode into, so it ships on.
+# The AAC-LC encoder for the AAC audio format and the HLS audio path.
 transcode-aac = ["transcode", "dep:xaac-rs"]
 unstable-internals = []
 

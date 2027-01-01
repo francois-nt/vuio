@@ -33,7 +33,7 @@ And Less then 100Mb for 100000 objects.
 - **DLNA/UPnP Media Server** – Stream to any Smart TV or DLNA renderer with SSDP and mDNS (Bonjour) discovery.
 - **Multi-Protocol Casting** – Play directly to DLNA, Chromecast/Google TV, and AirPlay video receivers from the web UI or API.
 - **Dual Web Interfaces** – Modern Svelte web interface (`:8090`) alongside a lightweight built-in dashboard (`:8080`).
-- **AI Agent & MCP Integration** – Native Model Context Protocol (MCP 2026-07-28) support for AI assistants (Claude, ChatGPT, autonomous agents) to browse, search, and cast.
+- **AI Agent & MCP Integration** – Opt-in Model Context Protocol (MCP 2026-07-28) server support for AI assistants (Claude, ChatGPT, autonomous agents) to browse, search, and cast.
 - **Instant Search & Fast Indexing** – High-performance SQLite engine with parent-directory indexing and sub-millisecond SOAP browse cache.
 - **HTTP Range Streaming** – Full seek support for massive 4K/UHD media files.
 - **Broad Format Support** – MKV, MP4, AVI, WebM, MPEG-TS (`.ts` recordings), MP3, FLAC, WAV, AAC, OGG, JPEG, PNG, and more.

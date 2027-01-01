@@ -226,6 +226,16 @@ allowed_networks = []      # Allowed CIDR blocks (empty restricts to private/loo
 
 ### `[transcode]`
 
+Transcoding requires an opt-in Cargo build. The following command builds the
+`vuio` binary with all three codec features.
+
+```sh
+cargo build --release -p vuio-cli \
+  --features vuio-core/transcode-ac3,vuio-core/transcode-dts,vuio-core/transcode-aac
+```
+
+In that build, `transcode.enabled` controls transcoding at runtime.
+
 Sound for renderers that cannot decode AC-3, Dolby Digital Plus or DTS. Those
 codecs are licensed, and a television sold without the licence plays the picture
 and nothing else.

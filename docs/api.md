@@ -306,9 +306,10 @@ Endpoints for health monitoring, log scraping, and metrics.
 
 ## 4. Model Context Protocol (MCP) API
 
-One endpoint, on the main port, letting an AI assistant browse, search and cast
-the library. See the [MCP Integration Guide](mcp.md)
-for how to connect a client, and `mcp/reference.json` for the tool schemas.
+Builds with the `mcp` Cargo feature offer an endpoint on the main port for
+browsing, searching and casting. The [MCP Integration Guide](mcp.md) covers
+building the server and connecting a client. Tool schemas are in
+`mcp/reference.json`.
 
 ### MCP endpoint
 * **Endpoint**: `POST /mcp`

@@ -9,9 +9,9 @@ use crate::casting::{PlaybackItem, PlaybackState};
 // parses its own in `web::casting`.
 #[cfg(feature = "mcp")]
 use crate::casting::PlaybackAction;
-use crate::database::{
-    DatabaseManager, DatabaseReadSession, FileLocation, MediaFileQuery, MediaFileView,
-};
+use crate::database::{DatabaseManager, FileLocation};
+#[cfg(feature = "mcp")]
+use crate::database::{DatabaseReadSession, MediaFileQuery, MediaFileView};
 use crate::state::AppState;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -182,6 +182,7 @@ fn playback_url(file: &FileLocation, origin: &str) -> String {
     }
 }
 
+#[cfg(feature = "mcp")]
 pub(crate) async fn playlist_file_locations<D: DatabaseManager + 'static>(
     state: &AppState<D>,
     playlist_id: i64,
@@ -208,6 +209,7 @@ pub(crate) async fn playlist_file_locations<D: DatabaseManager + 'static>(
         .map_err(|error| format!("Database error: {error}"))
 }
 
+#[cfg(feature = "mcp")]
 pub async fn cast_playlist_helper<D: DatabaseManager + 'static>(
     state: &AppState<D>,
     playlist_id: i64,

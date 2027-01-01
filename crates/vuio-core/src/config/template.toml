@@ -41,6 +41,7 @@ session_ttl_hours = 12
 allowed_networks = []
 
 # Model Context Protocol server, at POST /mcp on the main port.
+# Requires a build with the optional mcp Cargo feature enabled.
 # Lets an AI agent browse, search, build playlists and cast to your devices.
 [mcp]
 enabled = true
@@ -88,6 +89,7 @@ backup_enabled = false
 enabled = false
 
 # Audio for TVs that cannot decode AC-3, Dolby Digital Plus or DTS.
+# Requires a build with the optional transcode codec features enabled.
 # Those codecs are licensed, and a set sold without the licence plays the
 # picture and nothing else. When this is on, such a film is offered twice — the
 # original and an already-decoded version — and the TV plays whichever it can.

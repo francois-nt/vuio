@@ -2,6 +2,18 @@
 
 VuIO implements the **Model Context Protocol (MCP)** specification, allowing AI assistants (such as Claude, ChatGPT, and autonomous agents) to browse and search your media library, construct playlists, and cast media to TVs and smart speakers on your local network.
 
+## Building with MCP support
+
+The MCP server is opt-in. Enable the Cargo feature when building the server
+binary or building a Docker image from source.
+
+```sh
+cargo build --release -p vuio-cli --features vuio-core/mcp
+docker build --build-arg VUIO_CARGO_FLAGS="--features vuio-core/mcp" -t vuio:mcp .
+```
+
+`mcp.enabled` controls the endpoint at runtime in builds with the feature.
+
 ---
 
 ## Connecting Claude
@@ -42,7 +54,8 @@ Double-click the generated `.mcpb` bundle to install it into Claude Desktop, the
 
 ### 4. CLI Stdio Bridge (`vuio mcp`)
 
-Any MCP client that supports stdio commands can interface with a remote or local VuIO instance:
+Any MCP client that supports stdio commands can connect to a remote or local
+VuIO server built with the MCP feature.
 
 ```bash
 vuio mcp --url http://nas.local:8080 --token-file ~/.vuio/admin.token

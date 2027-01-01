@@ -101,6 +101,7 @@ fn align_to_packets(length: u64) -> u64 {
 /// two-minute clip than for a three-hour film, and it is deliberately small: a
 /// genuine seek this close to the end lands in the last second or two of the
 /// film, where answering with padding costs nothing anyone would notice.
+#[cfg(all(feature = "transcode-aac", feature = "casting"))]
 pub(crate) fn is_probe_tail(first_byte: u64, promised: u64) -> bool {
     const SMALLEST: u64 = 64 * 1024;
     const LARGEST: u64 = 8 * 1024 * 1024;
