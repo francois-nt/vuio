@@ -41,7 +41,7 @@ fn pcm_i16_to_u8_le(pcm: &[i16]) -> Vec<u8> {
 
 fn pcm_u8_le_to_i16(bytes: &[u8]) -> Vec<i16> {
     let mut pcm = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
+    for chunk in bytes.as_chunks::<2>().0 {
         pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
     }
     pcm

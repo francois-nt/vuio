@@ -564,6 +564,9 @@ pub struct ServerConfig {
     #[serde(default = "default_uuid")]
     pub uuid: String,
     pub ip: Option<String>,
+    /// Optional PNG published as the UPnP device icon. Relative paths start beside the configuration file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

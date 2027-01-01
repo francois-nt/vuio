@@ -10,6 +10,9 @@ interface = "0.0.0.0"
 name = "VuIO Server"
 uuid = "00000000-0000-0000-0000-000000000000"
 ip = ""
+# Optional UPnP device icon. Requires the custom-device-icon Cargo feature.
+# Relative paths start beside this configuration file.
+# icon_path = "/etc/vuio/icon.png"
 
 # Network configuration
 # SSDP is used for DLNA device discovery

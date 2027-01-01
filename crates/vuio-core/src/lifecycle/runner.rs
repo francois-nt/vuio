@@ -149,7 +149,10 @@ where
 
     let app_state = AppState {
         config: config.clone(),
-        live_config: Arc::new(crate::state::LiveConfig::new(config.clone())),
+        live_config: Arc::new(crate::state::LiveConfig::for_config_file(
+            config.clone(),
+            config_manager.get_config_path(),
+        )),
         // Seeded from the configured port so nothing reads a zero before the first
         // bind; overwritten with the address actually taken once the listener is up.
         http_binding: Arc::new(crate::state::HttpBinding::new(config.server.port)),

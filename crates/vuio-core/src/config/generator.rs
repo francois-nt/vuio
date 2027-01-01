@@ -87,6 +87,11 @@ impl ConfigGenerator {
         } else {
             server_table.remove("ip");
         }
+        if let Some(icon_path) = &config.server.icon_path {
+            server_table["icon_path"] = value(icon_path);
+        } else {
+            server_table.remove("icon_path");
+        }
 
         Ok(())
     }
@@ -536,6 +541,7 @@ mod tests {
                 name: "Test Server".to_string(),
                 uuid: Uuid::new_v4().to_string(),
                 ip: Some("192.168.1.100".to_string()),
+                icon_path: Some("icons/server.png".to_string()),
             },
             network: NetworkConfig {
                 interface_selection: NetworkInterfaceConfig::Specific("eth0".to_string()),
@@ -617,6 +623,10 @@ mod tests {
         assert_eq!(parsed_config.server.interface, "127.0.0.1");
         assert_eq!(parsed_config.server.name, "Test Server");
         assert_eq!(parsed_config.server.ip, Some("192.168.1.100".to_string()));
+        assert_eq!(
+            parsed_config.server.icon_path.as_deref(),
+            Some("icons/server.png")
+        );
         assert_eq!(parsed_config.network.multicast_ttl, 8);
         assert_eq!(parsed_config.network.announce_interval_seconds, 60);
         assert!(!parsed_config.media.scan_on_startup);
@@ -651,6 +661,7 @@ mod tests {
                 name: "VuIO Server".to_string(),
                 uuid: Uuid::new_v4().to_string(),
                 ip: None, // Test None case
+                icon_path: None,
             },
             network: NetworkConfig {
                 interface_selection: NetworkInterfaceConfig::Auto,

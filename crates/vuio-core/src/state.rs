@@ -3,11 +3,22 @@ use crate::{
     config::AppConfig,
     database::DatabaseManager,
     platform::{filesystem::FileSystemManager, PlatformInfo},
+    web::device_icon::DeviceIcon,
 };
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+};
+
+/// Keeps the loaded icon and the configuration that selected it together.
+struct ConfigSnapshot {
+    config: Arc<AppConfig>,
+    device_icon: DeviceIcon,
+}
 
 pub struct LiveConfig {
-    config: std::sync::RwLock<Arc<AppConfig>>,
+    snapshot: RwLock<ConfigSnapshot>,
+    config_directory: PathBuf,
     /// Notifies subsystems that hold resources built from the configuration — the
     /// listener, the SSDP service — that they may need to rebuild.
     ///
@@ -21,28 +32,55 @@ pub struct LiveConfig {
 }
 
 impl LiveConfig {
+    /// Uses the process working directory as the base for relative paths.
     pub fn new(config: Arc<AppConfig>) -> Self {
+        Self::for_config_file(config, Path::new(""))
+    }
+
+    /// Loads the initial configuration and resolves relative icon paths beside its TOML file.
+    pub fn for_config_file(config: Arc<AppConfig>, path: &Path) -> Self {
+        let config_directory = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        let device_icon = DeviceIcon::load(&config_directory, config.server.icon_path.as_deref());
         let (changes, _) = tokio::sync::watch::channel(config.clone());
         Self {
-            config: std::sync::RwLock::new(config),
+            snapshot: RwLock::new(ConfigSnapshot {
+                config,
+                device_icon,
+            }),
+            config_directory,
             changes,
         }
     }
 
     pub fn load(&self) -> Arc<AppConfig> {
-        self.config
+        self.snapshot
             .read()
             .unwrap_or_else(|error| error.into_inner())
+            .config
             .clone()
     }
 
+    /// Reads the server configuration and the corresponding icon from the same snapshot.
+    pub(crate) fn load_with_icon(&self) -> (Arc<AppConfig>, DeviceIcon) {
+        let snapshot = self
+            .snapshot
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        (snapshot.config.clone(), snapshot.device_icon.clone())
+    }
+
     pub fn store(&self, config: Arc<AppConfig>) {
+        let device_icon =
+            DeviceIcon::load(&self.config_directory, config.server.icon_path.as_deref());
         // The value first: a subscriber woken by the notification reads through
         // `current_config()`, and must not see the config it is being told to leave.
         *self
-            .config
+            .snapshot
             .write()
-            .unwrap_or_else(|error| error.into_inner()) = config.clone();
+            .unwrap_or_else(|error| error.into_inner()) = ConfigSnapshot {
+            config: config.clone(),
+            device_icon,
+        };
         // Equal configs raise nothing, which is what dedupes the eager save against
         // the watcher echo of the same bytes.
         self.changes.send_if_modified(|current| {

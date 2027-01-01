@@ -5,8 +5,8 @@
 # - Native apps: ./config/config.toml
 # - Docker: /config/config.toml (mounted volume)
 #
-# Every setting below can also be viewed and changed from the dashboard's Admin tab,
-# which writes back to this file. A commented-out key is optional: leave it out and
+# The dashboard's Admin tab writes supported settings back to this file.
+# A commented-out key is optional: leave it out and
 # the default shown beside it applies. The keys that are not commented out are
 # required, and the server will not start without them.
 
@@ -19,6 +19,10 @@ uuid = "129c3ee9-4fd2-45ea-9f11-7a15e6d831ef"
 # Address written into the media URLs handed to clients. Detected when omitted;
 # usually only needed in Docker, where the container cannot see its host address.
 # ip = "192.168.1.126"
+# Custom UPnP device icon. Requires the custom-device-icon Cargo feature.
+# Relative paths start beside this file.
+# Omit to use the built-in logo. Unreadable or invalid PNGs also use the built-in logo.
+# icon_path = "/etc/vuio/icon.png"
 
 [network]
 interface_selection = "Auto"  # "Auto", "All", or a specific interface name

@@ -141,6 +141,7 @@ impl AppConfig {
                 .unwrap_or_else(|_| "VuIO DLNA Server".to_string()),
             uuid: std::env::var("VUIO_UUID").unwrap_or_else(|_| Uuid::new_v4().to_string()),
             ip: std::env::var("VUIO_IP").ok(),
+            icon_path: None,
         };
 
         let network = NetworkConfig {
@@ -456,6 +457,7 @@ impl AppConfig {
                 name: Self::get_platform_server_name(&platform_config),
                 uuid: Uuid::new_v4().to_string(),
                 ip: None,
+                icon_path: None,
             },
             network: NetworkConfig {
                 interface_selection: NetworkInterfaceConfig::Auto,

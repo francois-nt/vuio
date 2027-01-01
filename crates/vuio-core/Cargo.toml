@@ -69,6 +69,8 @@ dashboard = []
 diagnostics = ["dep:sysinfo"]
 mcp = []
 metadata = ["demux", "dep:base64"]
+# Load a custom UPnP device icon from the server configuration.
+custom-device-icon = ["dep:png"]
 
 # Internal, and not meant to be selected on its own: "symphonia is in this
 # build, so a container can be demuxed". Both `metadata` and `casting` need
@@ -178,6 +180,7 @@ http-body-util = "0.1"
 hyper = { version = "1.13", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 bytes = "1.12"
+png = { version = "0.18", optional = true }
 base64 = { version = "0.23", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 quick-xml = "0.42"

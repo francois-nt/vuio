@@ -4,6 +4,7 @@ pub mod auth;
 #[cfg(feature = "casting")]
 pub mod casting;
 pub mod client;
+pub(crate) mod device_icon;
 pub mod diagnostics;
 pub mod eventing;
 mod format;
@@ -490,6 +491,7 @@ pub fn create_router<D: DatabaseManager + 'static>(
     let mut router = Router::new()
         .route("/login", get(auth::login_page::<D>).post(auth::login::<D>))
         .route("/description.xml", get(soap::description_handler::<D>))
+        .route(device_icon::PATH, get(device_icon::serve::<D>))
         .route("/ContentDirectory.xml", get(soap::content_directory_scpd))
         .route(
             "/event/ContentDirectory",
